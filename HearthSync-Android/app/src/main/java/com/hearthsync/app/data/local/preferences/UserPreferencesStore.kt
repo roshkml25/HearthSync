@@ -18,7 +18,8 @@ private val Context.dataStore by preferencesDataStore(name = "hearthsync_prefs")
 
 data class UserPrefs(
     val userId: String = "",
-    val displayName: String = "You",
+    val displayName: String = "",
+    val hasSetProfileName: Boolean = false,
     val householdId: String = "",
     val inviteCode: String = "",
     val themeMode: String = "LIGHT", // LIGHT, DARK, SYSTEM
@@ -32,6 +33,7 @@ class UserPreferencesStore @Inject constructor(
     private object Keys {
         val USER_ID = stringPreferencesKey("user_id")
         val DISPLAY_NAME = stringPreferencesKey("display_name")
+        val HAS_SET_NAME = booleanPreferencesKey("has_set_profile_name")
         val HOUSEHOLD_ID = stringPreferencesKey("household_id")
         val INVITE_CODE = stringPreferencesKey("invite_code")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -41,9 +43,12 @@ class UserPreferencesStore @Inject constructor(
     val prefsFlow: Flow<UserPrefs> = context.dataStore.data
         .catch { ex -> if (ex is IOException) emit(emptyPreferences()) else throw ex }
         .map { p ->
+            val savedName = p[Keys.DISPLAY_NAME].orEmpty().trim()
+            val explicitSet = p[Keys.HAS_SET_NAME] ?: (savedName.isNotBlank() && savedName != "You")
             UserPrefs(
                 userId = p[Keys.USER_ID].orEmpty(),
-                displayName = p[Keys.DISPLAY_NAME]?.ifBlank { "You" } ?: "You",
+                displayName = savedName,
+                hasSetProfileName = explicitSet,
                 householdId = p[Keys.HOUSEHOLD_ID].orEmpty(),
                 inviteCode = p[Keys.INVITE_CODE].orEmpty(),
                 themeMode = p[Keys.THEME_MODE] ?: "LIGHT",
@@ -60,11 +65,13 @@ class UserPreferencesStore @Inject constructor(
         }
     }
 
-    suspend fun saveUserIdentity(userId: String, displayName: String) {
+    suspend fun saveUserIdentity(userId: String, displayName: String, markNameSet: Boolean = false) {
+        val clean = displayName.trim()
         runCatching {
             context.dataStore.edit { p ->
                 p[Keys.USER_ID] = userId
-                p[Keys.DISPLAY_NAME] = displayName.trim().ifBlank { "You" }
+                if (clean.isNotBlank()) p[Keys.DISPLAY_NAME] = clean
+                if (markNameSet && clean.isNotBlank()) p[Keys.HAS_SET_NAME] = true
             }
         }
     }

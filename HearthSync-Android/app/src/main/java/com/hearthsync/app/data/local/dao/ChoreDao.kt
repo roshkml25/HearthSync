@@ -48,11 +48,17 @@ interface ChoreDao {
     @Query("DELETE FROM chores WHERE id = :id")
     suspend fun deleteChoreById(id: String)
 
+    @Query("SELECT * FROM chore_logs WHERE id = :id LIMIT 1")
+    suspend fun getLogById(id: String): ChoreLogEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLog(log: ChoreLogEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLogs(logs: List<ChoreLogEntity>)
+
+    @Query("DELETE FROM chore_logs WHERE id = :id")
+    suspend fun deleteLogById(id: String)
 
     @Query("DELETE FROM chore_logs")
     suspend fun deleteAllLogs()

@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,12 +66,21 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
         if (tabStack.last() != tab) {
             tabStack.add(tab)
         }
+        if (tab == AppTab.TODAY || tab == AppTab.HISTORY) {
+            viewModel.onSilentRefresh()
+        }
     }
 
     fun navigateBack() {
         when {
             showChoreEditor -> showChoreEditor = false // Draft stays saved in ViewModel!
-            tabStack.size > 1 -> tabStack.removeAt(tabStack.lastIndex)
+            tabStack.size > 1 -> {
+                tabStack.removeAt(tabStack.lastIndex)
+                val dest = tabStack.last()
+                if (dest == AppTab.TODAY || dest == AppTab.HISTORY) {
+                    viewModel.onSilentRefresh()
+                }
+            }
         }
     }
 
@@ -163,10 +173,12 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
             AppTab.HISTORY -> HistoryTab(
                 logs = state.logs,
                 mode = state.historyMode,
+                isSyncing = state.isSyncing,
                 listState = historyScroll,
                 padding = padding,
                 onBack = ::navigateBack,
                 onModeChange = viewModel::setHistoryMode,
+                onRefresh = viewModel::onSyncNow,
                 onRequestClearLogs = { showClearLogsDialog = true }
             )
             AppTab.HOUSEHOLD -> HouseholdTab(
@@ -183,7 +195,7 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
         AlertDialog(
             onDismissRequest = { pendingDeleteChore = null },
             title = { Text("Remove chore?") },
-            text = { Text("Remove \"${chore.batchLabel ?: chore.title}\" from both phones? You can restore starter chores anytime from Household settings.") },
+            text = { Text("Remove \"${chore.batchLabel ?: chore.title}\" from both phones?") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -218,8 +230,36 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
             }
         )
     }
+
+    // Prompt for user's profile name if not set yet (used in greeting & completed chores)
+    if (state.prefsLoaded && !state.prefs.hasSetProfileName) {
+        var nameInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Welcome to HearthSync", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("What should we call you? Your name appears in your greeting and on completed chores.")
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("Your name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.onSubmitProfileName(nameInput) },
+                    enabled = nameInput.trim().isNotEmpty()
+                ) { Text("Save Name") }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TodayTab(
     state: HearthSyncUiState,
@@ -238,40 +278,61 @@ private fun TodayTab(
     val haptics = LocalHapticFeedback.current
     val dailyPct = if (state.dailyTotal == 0) 0f else state.dailyDone.toFloat() / state.dailyTotal
     val dateLabel = remember { SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date()) }
+    val greeting = remember(state.prefs.displayName) {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val part = when (hour) {
+            in 4..11 -> "Good Morning"
+            in 12..16 -> "Good Afternoon"
+            in 17..21 -> "Good Evening"
+            else -> "Good Night"
+        }
+        val cleanName = state.prefs.displayName.trim()
+        if (cleanName.isNotBlank() && cleanName != "You") "$part, $cleanName" else part
+    }
     val memberNames = remember(state.members) {
         state.members.map { it.displayName }.distinct().take(3).joinToString(", ")
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize().padding(padding),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    PullToRefreshBox(
+        isRefreshing = state.isSyncing,
+        onRefresh = onSyncNow,
+        modifier = Modifier.fillMaxSize().padding(padding)
     ) {
-        item {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (canGoBack) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (canGoBack) {
+                            IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                            }
+                        }
+                        Box(
+                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Home, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(greeting, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text("HearthSync · $dateLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Box(
-                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.Home, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
-                    }
-                    Column {
-                        Text("HearthSync", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        Text(dateLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                Box(contentAlignment = Alignment.Center) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(
                         progress = { dailyPct },
                         modifier = Modifier.size(56.dp),
@@ -418,6 +479,7 @@ private fun TodayTab(
                 onEdit = { onEditChore(chore) },
                 onDelete = { onRequestDelete(chore) }
             )
+        }
         }
     }
 }
@@ -613,10 +675,12 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
 private fun HistoryTab(
     logs: List<ChoreLogEntity>,
     mode: String,
+    isSyncing: Boolean,
     listState: LazyListState,
     padding: PaddingValues,
     onBack: () -> Unit,
     onModeChange: (String) -> Unit,
+    onRefresh: () -> Unit,
     onRequestClearLogs: () -> Unit
 ) {
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
@@ -639,14 +703,19 @@ private fun HistoryTab(
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
         )
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        PullToRefreshBox(
+            isRefreshing = isSyncing,
+            onRefresh = onRefresh,
+            modifier = Modifier.fillMaxSize()
         ) {
-            item {
-                Text("Every completion, edit, subtask check, and laundry stage is logged here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item {
+                    Text("Every completion, edit, subtask check, and laundry stage is logged here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = mode == "DAY", onClick = { onModeChange("DAY") }, label = { Text("Day-wise") })
@@ -709,6 +778,7 @@ private fun HistoryTab(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -852,24 +922,6 @@ private fun HouseholdTab(
                             listOf("LIGHT" to "Light", "DARK" to "Dark", "SYSTEM" to "System").forEach { (key, lbl) ->
                                 FilterChip(selected = state.prefs.themeMode == key, onClick = { viewModel.onSetTheme(key) }, label = { Text(lbl) })
                             }
-                        }
-                    }
-                }
-            }
-
-            // Starter Chores Maintenance Card
-            item {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Starter Chores", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text("All boilerplate chores can be edited or removed on the Today screen. Restore them here anytime.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        OutlinedButton(onClick = viewModel::onRestoreStarterChores, modifier = Modifier.fillMaxWidth()) {
-                            Text("Restore Starter Chores")
                         }
                     }
                 }

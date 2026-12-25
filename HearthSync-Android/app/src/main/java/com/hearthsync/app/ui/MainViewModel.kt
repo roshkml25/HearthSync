@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -67,7 +68,8 @@ private data class UiControlBundle(
 private data class DraftBundle(
     val choreDraft: ChoreDraft,
     val joinCodeDraft: String,
-    val displayNameDraft: String
+    val displayNameDraft: String,
+    val prefsLoaded: Boolean
 )
 
 data class HearthSyncUiState(
@@ -77,6 +79,7 @@ data class HearthSyncUiState(
     val logs: List<ChoreLogEntity> = emptyList(),
     val members: List<HouseholdMember> = emptyList(),
     val prefs: UserPrefs = UserPrefs(),
+    val prefsLoaded: Boolean = false,
     val dailyDone: Int = 0,
     val dailyTotal: Int = 0,
     val weekendDone: Int = 0,
@@ -111,6 +114,7 @@ class MainViewModel @Inject constructor(
     private val choreDraftFlow = MutableStateFlow(ChoreDraft())
     private val joinCodeDraftFlow = MutableStateFlow("")
     private val displayNameDraftFlow = MutableStateFlow("")
+    private val prefsLoadedFlow = MutableStateFlow(false)
     private var nameInitialized = false
 
     private val membersFlow = repository.observePrefs()
@@ -121,12 +125,19 @@ class MainViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             repository.observePrefs().collect { p ->
-                if (!nameInitialized && p.displayName.isNotBlank()) {
+                prefsLoadedFlow.value = true
+                if (!nameInitialized && p.hasSetProfileName && p.displayName.isNotBlank()) {
                     displayNameDraftFlow.value = p.displayName
                     nameInitialized = true
                 }
             }
         }
+        // Live real-time Firestore listeners for BOTH chores & activityLogs whenever paired!
+        repository.observePrefs()
+            .map { it.householdId }
+            .distinctUntilChanged()
+            .flatMapLatest { hhId -> repository.observeRealtimeHouseholdSync(hhId) }
+            .launchIn(viewModelScope)
     }
 
     private val coreFlow = combine(
@@ -152,9 +163,10 @@ class MainViewModel @Inject constructor(
     private val draftsFlow = combine(
         choreDraftFlow,
         joinCodeDraftFlow,
-        displayNameDraftFlow
-    ) { draft, joinCode, nameDraft ->
-        DraftBundle(draft, joinCode, nameDraft)
+        displayNameDraftFlow,
+        prefsLoadedFlow
+    ) { draft, joinCode, nameDraft, prefsLoaded ->
+        DraftBundle(draft, joinCode, nameDraft, prefsLoaded)
     }
 
     val uiState: StateFlow<HearthSyncUiState> = combine(coreFlow, controlsFlow, draftsFlow) { core, ctrl, drafts ->
@@ -171,6 +183,7 @@ class MainViewModel @Inject constructor(
             logs = core.logs,
             members = core.members,
             prefs = core.prefs,
+            prefsLoaded = drafts.prefsLoaded,
             dailyDone = dailyOnly.count { it.isCompleted },
             dailyTotal = dailyOnly.size,
             weekendDone = weekend.count { it.isCompleted },
@@ -294,12 +307,12 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun onRestoreStarterChores() {
+    fun onSilentRefresh() {
+        if (!uiState.value.isPaired || isSyncingFlow.value) return
         viewModelScope.launch {
-            repository.restoreStarterChores().onSuccess {
-                toastFlow.value = "Starter chores restored."
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }
+            isSyncingFlow.value = true
+            runCatching { repository.syncPendingAndPull() }
+            isSyncingFlow.value = false
         }
     }
 
@@ -354,10 +367,25 @@ class MainViewModel @Inject constructor(
     }
 
     fun onSaveDisplayName() {
-        val name = displayNameDraftFlow.value
+        saveDisplayNameInternal(displayNameDraftFlow.value)
+    }
+
+    fun onSubmitProfileName(name: String) {
+        saveDisplayNameInternal(name)
+    }
+
+    private fun saveDisplayNameInternal(rawName: String) {
+        val name = rawName.trim()
+        if (name.isBlank()) {
+            toastFlow.value = "Please enter your name."
+            return
+        }
+        displayNameDraftFlow.value = name
+        nameInitialized = true
         viewModelScope.launch {
-            repository.updateDisplayName(name)
-            toastFlow.value = "Profile name updated — synced to partner."
+            runCatching { repository.updateDisplayName(name) }
+                .onSuccess { toastFlow.value = "Profile name saved — synced to partner." }
+                .onFailure { toastFlow.value = it.message ?: "Please enter your name." }
         }
     }
 

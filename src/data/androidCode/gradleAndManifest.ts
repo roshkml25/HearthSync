@@ -164,7 +164,7 @@ android.nonTransitiveRClass=true
     path: 'app/build.gradle.kts',
     group: 'Gradle & Config',
     language: 'kotlin',
-    summary: 'App-level Gradle config (v1.2.0, modern compilerOptions, Compose, Hilt, Room, WorkManager, Firebase Spark).',
+    summary: 'App-level Gradle config (v1.3.0, lint Java 25 workaround, Compose, Hilt, Room, WorkManager, Firebase Spark).',
     content: `plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -183,8 +183,8 @@ android {
         applicationId = "com.hearthsync.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -217,6 +217,12 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+
+    lint {
+        // Avoids AGP 8.7.x lintVital parser crash on Android Studio Embedded JDK 25
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 }
 

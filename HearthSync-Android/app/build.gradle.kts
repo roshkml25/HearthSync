@@ -16,8 +16,8 @@ android {
         applicationId = "com.hearthsync.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -50,6 +50,12 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+
+    lint {
+        // Avoids AGP 8.7.x lintVital parser crash on Android Studio Embedded JDK 25
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 }
 

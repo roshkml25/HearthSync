@@ -181,7 +181,7 @@ fun HearthSyncTheme(
     path: 'app/src/main/java/com/hearthsync/app/ui/MainViewModel.kt',
     group: 'Compose UI',
     language: 'kotlin',
-    summary: 'StateFlow ViewModel preserving all typed drafts/filters across navigation, live connected members, edit/delete CRUD, and clear logs.',
+    summary: 'StateFlow ViewModel with real-time household sync, silent tab refresh, saved drafts, name prompt state, edit/delete CRUD, and clear logs.',
     content: `package com.hearthsync.app.ui
 
 import android.content.Context
@@ -207,6 +207,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -251,7 +252,8 @@ private data class UiControlBundle(
 private data class DraftBundle(
     val choreDraft: ChoreDraft,
     val joinCodeDraft: String,
-    val displayNameDraft: String
+    val displayNameDraft: String,
+    val prefsLoaded: Boolean
 )
 
 data class HearthSyncUiState(
@@ -261,6 +263,7 @@ data class HearthSyncUiState(
     val logs: List<ChoreLogEntity> = emptyList(),
     val members: List<HouseholdMember> = emptyList(),
     val prefs: UserPrefs = UserPrefs(),
+    val prefsLoaded: Boolean = false,
     val dailyDone: Int = 0,
     val dailyTotal: Int = 0,
     val weekendDone: Int = 0,
@@ -295,6 +298,7 @@ class MainViewModel @Inject constructor(
     private val choreDraftFlow = MutableStateFlow(ChoreDraft())
     private val joinCodeDraftFlow = MutableStateFlow("")
     private val displayNameDraftFlow = MutableStateFlow("")
+    private val prefsLoadedFlow = MutableStateFlow(false)
     private var nameInitialized = false
 
     private val membersFlow = repository.observePrefs()
@@ -305,12 +309,19 @@ class MainViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             repository.observePrefs().collect { p ->
-                if (!nameInitialized && p.displayName.isNotBlank()) {
+                prefsLoadedFlow.value = true
+                if (!nameInitialized && p.hasSetProfileName && p.displayName.isNotBlank()) {
                     displayNameDraftFlow.value = p.displayName
                     nameInitialized = true
                 }
             }
         }
+        // Live real-time Firestore listeners for BOTH chores & activityLogs whenever paired!
+        repository.observePrefs()
+            .map { it.householdId }
+            .distinctUntilChanged()
+            .flatMapLatest { hhId -> repository.observeRealtimeHouseholdSync(hhId) }
+            .launchIn(viewModelScope)
     }
 
     private val coreFlow = combine(
@@ -336,9 +347,10 @@ class MainViewModel @Inject constructor(
     private val draftsFlow = combine(
         choreDraftFlow,
         joinCodeDraftFlow,
-        displayNameDraftFlow
-    ) { draft, joinCode, nameDraft ->
-        DraftBundle(draft, joinCode, nameDraft)
+        displayNameDraftFlow,
+        prefsLoadedFlow
+    ) { draft, joinCode, nameDraft, prefsLoaded ->
+        DraftBundle(draft, joinCode, nameDraft, prefsLoaded)
     }
 
     val uiState: StateFlow<HearthSyncUiState> = combine(coreFlow, controlsFlow, draftsFlow) { core, ctrl, drafts ->
@@ -355,6 +367,7 @@ class MainViewModel @Inject constructor(
             logs = core.logs,
             members = core.members,
             prefs = core.prefs,
+            prefsLoaded = drafts.prefsLoaded,
             dailyDone = dailyOnly.count { it.isCompleted },
             dailyTotal = dailyOnly.size,
             weekendDone = weekend.count { it.isCompleted },
@@ -478,12 +491,12 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun onRestoreStarterChores() {
+    fun onSilentRefresh() {
+        if (!uiState.value.isPaired || isSyncingFlow.value) return
         viewModelScope.launch {
-            repository.restoreStarterChores().onSuccess {
-                toastFlow.value = "Starter chores restored."
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }
+            isSyncingFlow.value = true
+            runCatching { repository.syncPendingAndPull() }
+            isSyncingFlow.value = false
         }
     }
 
@@ -538,10 +551,25 @@ class MainViewModel @Inject constructor(
     }
 
     fun onSaveDisplayName() {
-        val name = displayNameDraftFlow.value
+        saveDisplayNameInternal(displayNameDraftFlow.value)
+    }
+
+    fun onSubmitProfileName(name: String) {
+        saveDisplayNameInternal(name)
+    }
+
+    private fun saveDisplayNameInternal(rawName: String) {
+        val name = rawName.trim()
+        if (name.isBlank()) {
+            toastFlow.value = "Please enter your name."
+            return
+        }
+        displayNameDraftFlow.value = name
+        nameInitialized = true
         viewModelScope.launch {
-            repository.updateDisplayName(name)
-            toastFlow.value = "Profile name updated — synced to partner."
+            runCatching { repository.updateDisplayName(name) }
+                .onSuccess { toastFlow.value = "Profile name saved — synced to partner." }
+                .onFailure { toastFlow.value = it.message ?: "Please enter your name." }
         }
     }
 
@@ -573,7 +601,7 @@ class MainViewModel @Inject constructor(
     path: 'app/src/main/java/com/hearthsync/app/ui/MainShellScreen.kt',
     group: 'Compose UI',
     language: 'kotlin',
-    summary: 'Full app shell with real Back navigation stack, TopAppBar Back arrows, context persistence, editable/deletable chores, Connected Devices card, and Clear Logs.',
+    summary: 'Full app shell with pull-to-refresh, silent refresh on navigation, greeting + name prompt, Back stack, saved drafts, Connected Devices, and Clear Logs.',
     content: `package com.hearthsync.app.ui
 
 import androidx.activity.compose.BackHandler
@@ -594,6 +622,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -641,12 +670,21 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
         if (tabStack.last() != tab) {
             tabStack.add(tab)
         }
+        if (tab == AppTab.TODAY || tab == AppTab.HISTORY) {
+            viewModel.onSilentRefresh()
+        }
     }
 
     fun navigateBack() {
         when {
             showChoreEditor -> showChoreEditor = false // Draft stays saved in ViewModel!
-            tabStack.size > 1 -> tabStack.removeAt(tabStack.lastIndex)
+            tabStack.size > 1 -> {
+                tabStack.removeAt(tabStack.lastIndex)
+                val dest = tabStack.last()
+                if (dest == AppTab.TODAY || dest == AppTab.HISTORY) {
+                    viewModel.onSilentRefresh()
+                }
+            }
         }
     }
 
@@ -739,10 +777,12 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
             AppTab.HISTORY -> HistoryTab(
                 logs = state.logs,
                 mode = state.historyMode,
+                isSyncing = state.isSyncing,
                 listState = historyScroll,
                 padding = padding,
                 onBack = ::navigateBack,
                 onModeChange = viewModel::setHistoryMode,
+                onRefresh = viewModel::onSyncNow,
                 onRequestClearLogs = { showClearLogsDialog = true }
             )
             AppTab.HOUSEHOLD -> HouseholdTab(
@@ -759,7 +799,7 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
         AlertDialog(
             onDismissRequest = { pendingDeleteChore = null },
             title = { Text("Remove chore?") },
-            text = { Text("Remove \\"\${chore.batchLabel ?: chore.title}\\" from both phones? You can restore starter chores anytime from Household settings.") },
+            text = { Text("Remove \\"\${chore.batchLabel ?: chore.title}\\" from both phones?") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -794,8 +834,36 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
             }
         )
     }
+
+    // Prompt for user's profile name if not set yet (used in greeting & completed chores)
+    if (state.prefsLoaded && !state.prefs.hasSetProfileName) {
+        var nameInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Welcome to HearthSync", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("What should we call you? Your name appears in your greeting and on completed chores.")
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("Your name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.onSubmitProfileName(nameInput) },
+                    enabled = nameInput.trim().isNotEmpty()
+                ) { Text("Save Name") }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TodayTab(
     state: HearthSyncUiState,
@@ -814,40 +882,61 @@ private fun TodayTab(
     val haptics = LocalHapticFeedback.current
     val dailyPct = if (state.dailyTotal == 0) 0f else state.dailyDone.toFloat() / state.dailyTotal
     val dateLabel = remember { SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date()) }
+    val greeting = remember(state.prefs.displayName) {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val part = when (hour) {
+            in 4..11 -> "Good Morning"
+            in 12..16 -> "Good Afternoon"
+            in 17..21 -> "Good Evening"
+            else -> "Good Night"
+        }
+        val cleanName = state.prefs.displayName.trim()
+        if (cleanName.isNotBlank() && cleanName != "You") "$part, $cleanName" else part
+    }
     val memberNames = remember(state.members) {
         state.members.map { it.displayName }.distinct().take(3).joinToString(", ")
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxSize().padding(padding),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    PullToRefreshBox(
+        isRefreshing = state.isSyncing,
+        onRefresh = onSyncNow,
+        modifier = Modifier.fillMaxSize().padding(padding)
     ) {
-        item {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (canGoBack) {
-                        IconButton(onClick = onBack) {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (canGoBack) {
+                            IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                            }
+                        }
+                        Box(
+                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Home, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(greeting, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text("HearthSync · $dateLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Box(
-                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.Home, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
-                    }
-                    Column {
-                        Text("HearthSync", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        Text(dateLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                Box(contentAlignment = Alignment.Center) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(
                         progress = { dailyPct },
                         modifier = Modifier.size(56.dp),
@@ -994,6 +1083,7 @@ private fun TodayTab(
                 onEdit = { onEditChore(chore) },
                 onDelete = { onRequestDelete(chore) }
             )
+        }
         }
     }
 }
@@ -1189,10 +1279,12 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
 private fun HistoryTab(
     logs: List<ChoreLogEntity>,
     mode: String,
+    isSyncing: Boolean,
     listState: LazyListState,
     padding: PaddingValues,
     onBack: () -> Unit,
     onModeChange: (String) -> Unit,
+    onRefresh: () -> Unit,
     onRequestClearLogs: () -> Unit
 ) {
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
@@ -1215,14 +1307,19 @@ private fun HistoryTab(
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
         )
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        PullToRefreshBox(
+            isRefreshing = isSyncing,
+            onRefresh = onRefresh,
+            modifier = Modifier.fillMaxSize()
         ) {
-            item {
-                Text("Every completion, edit, subtask check, and laundry stage is logged here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item {
+                    Text("Every completion, edit, subtask check, and laundry stage is logged here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = mode == "DAY", onClick = { onModeChange("DAY") }, label = { Text("Day-wise") })
@@ -1285,6 +1382,7 @@ private fun HistoryTab(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -1428,24 +1526,6 @@ private fun HouseholdTab(
                             listOf("LIGHT" to "Light", "DARK" to "Dark", "SYSTEM" to "System").forEach { (key, lbl) ->
                                 FilterChip(selected = state.prefs.themeMode == key, onClick = { viewModel.onSetTheme(key) }, label = { Text(lbl) })
                             }
-                        }
-                    }
-                }
-            }
-
-            // Starter Chores Maintenance Card
-            item {
-                Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Starter Chores", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text("All boilerplate chores can be edited or removed on the Today screen. Restore them here anytime.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        OutlinedButton(onClick = viewModel::onRestoreStarterChores, modifier = Modifier.fillMaxWidth()) {
-                            Text("Restore Starter Chores")
                         }
                     }
                 }
@@ -1750,8 +1830,8 @@ class ChoreScheduleEngineTest {
     path: 'FIREBASE_SETUP.md',
     group: 'Setup Guide',
     language: 'markdown',
-    summary: 'Updated Firestore rules (incl. Clear Logs delete), Console inspection guide, and detailed in-app APK updater steps.',
-    content: `# HearthSync v1.2.0 — Firebase Spark & In-App Self-Update Guide
+    summary: 'Updated Firestore rules (incl. Clear Logs delete), Console inspection guide, and v1.3.0 in-app APK updater steps.',
+    content: `# HearthSync v1.3.0 — Firebase Spark & In-App Self-Update Guide
 
 ## 1. Firestore Security Rules (Free Spark Plan)
 In **Databases & Storage → Firestore Database → Rules**, publish:
@@ -1793,12 +1873,12 @@ service cloud.firestore {
 
 ## 3. How Play Store-Style In-App Updates Work (100% Free)
 1. Always sign your APKs with the **same keystore** (via **Build → Generate Signed Bundle / APK**) so Android updates in place without wiping data.
-2. Bump \`versionCode\` (e.g. \`3 -> 4\`) and \`versionName\` (e.g. \`"1.2.1"\`) in \`app/build.gradle.kts\`.
+2. Bump \`versionCode\` (e.g. \`3 -> 4\`) and \`versionName\` (e.g. \`"1.3.0"\`) in \`app/build.gradle.kts\`.
 3. Upload the new \`.apk\` file to a free **GitHub Release** to get a direct HTTPS URL, e.g.:
-   \`https://github.com/YOUR_NAME/hearthsync/releases/download/v1.2.1/HearthSync-1.2.1.apk\`
+   \`https://github.com/YOUR_NAME/hearthsync/releases/download/v1.3.0/app-release.apk\`
 4. In Firestore, open collection \`appUpdates\` → document \`latest\`, and update:
    - \`versionCode\`: \`4\` (number)
-   - \`versionName\`: \`"1.2.1"\` (string)
+   - \`versionName\`: \`"1.3.0"\` (string)
    - \`downloadUrl\`: your direct HTTPS \`.apk\` link (string)
    - \`releaseNotes\`: short summary of changes (string)
 5. On either phone: **Household → App Updates → Check for Updates → Update Now**. Android downloads the APK in the background and opens the system **Update** prompt (one tap for Android security).

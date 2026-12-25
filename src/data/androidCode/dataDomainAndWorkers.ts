@@ -216,11 +216,17 @@ interface ChoreDao {
     @Query("DELETE FROM chores WHERE id = :id")
     suspend fun deleteChoreById(id: String)
 
+    @Query("SELECT * FROM chore_logs WHERE id = :id LIMIT 1")
+    suspend fun getLogById(id: String): ChoreLogEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLog(log: ChoreLogEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLogs(logs: List<ChoreLogEntity>)
+
+    @Query("DELETE FROM chore_logs WHERE id = :id")
+    suspend fun deleteLogById(id: String)
 
     @Query("DELETE FROM chore_logs")
     suspend fun deleteAllLogs()
@@ -397,7 +403,8 @@ private val Context.dataStore by preferencesDataStore(name = "hearthsync_prefs")
 
 data class UserPrefs(
     val userId: String = "",
-    val displayName: String = "You",
+    val displayName: String = "",
+    val hasSetProfileName: Boolean = false,
     val householdId: String = "",
     val inviteCode: String = "",
     val themeMode: String = "LIGHT", // LIGHT, DARK, SYSTEM
@@ -411,6 +418,7 @@ class UserPreferencesStore @Inject constructor(
     private object Keys {
         val USER_ID = stringPreferencesKey("user_id")
         val DISPLAY_NAME = stringPreferencesKey("display_name")
+        val HAS_SET_NAME = booleanPreferencesKey("has_set_profile_name")
         val HOUSEHOLD_ID = stringPreferencesKey("household_id")
         val INVITE_CODE = stringPreferencesKey("invite_code")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -420,9 +428,12 @@ class UserPreferencesStore @Inject constructor(
     val prefsFlow: Flow<UserPrefs> = context.dataStore.data
         .catch { ex -> if (ex is IOException) emit(emptyPreferences()) else throw ex }
         .map { p ->
+            val savedName = p[Keys.DISPLAY_NAME].orEmpty().trim()
+            val explicitSet = p[Keys.HAS_SET_NAME] ?: (savedName.isNotBlank() && savedName != "You")
             UserPrefs(
                 userId = p[Keys.USER_ID].orEmpty(),
-                displayName = p[Keys.DISPLAY_NAME]?.ifBlank { "You" } ?: "You",
+                displayName = savedName,
+                hasSetProfileName = explicitSet,
                 householdId = p[Keys.HOUSEHOLD_ID].orEmpty(),
                 inviteCode = p[Keys.INVITE_CODE].orEmpty(),
                 themeMode = p[Keys.THEME_MODE] ?: "LIGHT",
@@ -439,11 +450,13 @@ class UserPreferencesStore @Inject constructor(
         }
     }
 
-    suspend fun saveUserIdentity(userId: String, displayName: String) {
+    suspend fun saveUserIdentity(userId: String, displayName: String, markNameSet: Boolean = false) {
+        val clean = displayName.trim()
         runCatching {
             context.dataStore.edit { p ->
                 p[Keys.USER_ID] = userId
-                p[Keys.DISPLAY_NAME] = displayName.trim().ifBlank { "You" }
+                if (clean.isNotBlank()) p[Keys.DISPLAY_NAME] = clean
+                if (markNameSet && clean.isNotBlank()) p[Keys.HAS_SET_NAME] = true
             }
         }
     }
@@ -1119,10 +1132,12 @@ import com.hearthsync.app.data.local.preferences.UserPrefs
 import com.hearthsync.app.data.remote.FirestoreMappers
 import com.hearthsync.app.domain.engine.ChoreScheduleEngine
 import com.hearthsync.app.domain.engine.ConflictResolver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 import javax.inject.Inject
@@ -1159,7 +1174,52 @@ class ChoreRepositoryImpl @Inject constructor(
         awaitClose { reg.remove() }
     }
 
-    /** Seeds the 8 starter chores strictly ONCE so deleting boilerplate chores never resurrects them. */
+    /**
+     * Real-time Firestore sync listeners for BOTH chores and activityLogs.
+     * Any completion, edit, delete, or subtask change on Phone 1 arrives on Phone 2 within ~1 second!
+     */
+    fun observeRealtimeHouseholdSync(householdId: String): Flow<Unit> = callbackFlow {
+        if (householdId.isBlank()) {
+            close()
+            return@callbackFlow
+        }
+        var choresReg: com.google.firebase.firestore.ListenerRegistration? = null
+        var logsReg: com.google.firebase.firestore.ListenerRegistration? = null
+
+        launch(Dispatchers.IO) {
+            runCatching { ensureAnonymousUser() }
+            val hhRef = firestore.collection("households").document(householdId)
+
+            choresReg = hhRef.collection("chores").addSnapshotListener { snap, err ->
+                if (err != null || snap == null) return@addSnapshotListener
+                launch(Dispatchers.IO) {
+                    for (doc in snap.documents) {
+                        val remote = FirestoreMappers.choreFromDoc(doc) ?: continue
+                        mergeRemoteChoreIntoRoom(remote)
+                    }
+                    trySend(Unit)
+                }
+            }
+
+            logsReg = hhRef.collection("activityLogs").limit(250).addSnapshotListener { snap, err ->
+                if (err != null || snap == null) return@addSnapshotListener
+                launch(Dispatchers.IO) {
+                    for (doc in snap.documents) {
+                        val remote = FirestoreMappers.logFromDoc(doc) ?: continue
+                        mergeRemoteLogIntoRoom(remote)
+                    }
+                    trySend(Unit)
+                }
+            }
+        }
+
+        awaitClose {
+            choresReg?.remove()
+            logsReg?.remove()
+        }
+    }
+
+    /** Seeds the 8 starter chores strictly ONCE so deleting chores never resurrects them. */
     suspend fun ensureSeededOnce() {
         val prefs = prefsStore.prefsFlow.first()
         if (!prefs.hasSeededDefaults) {
@@ -1168,20 +1228,6 @@ class ChoreRepositoryImpl @Inject constructor(
             }
             prefsStore.markSeededDefaults(true)
         }
-    }
-
-    suspend fun restoreStarterChores(nowMs: Long = System.currentTimeMillis()): Result<Unit> = runCatching {
-        val prefs = prefsStore.prefsFlow.first()
-        val paired = prefs.householdId.isNotBlank()
-        val defaults = AppDatabase.defaultChores(nowMs).map {
-            it.copy(
-                isDeleted = false,
-                lastUpdatedTimestamp = nowMs,
-                syncStatus = if (paired) SyncStatus.PENDING_UPLOAD else SyncStatus.SYNCED
-            )
-        }
-        choreDao.upsertChores(defaults)
-        prefsStore.markSeededDefaults(true)
     }
 
     suspend fun toggleChoreLocal(choreId: String, nowMs: Long = System.currentTimeMillis()): Result<ChoreEntity> =
@@ -1472,45 +1518,90 @@ class ChoreRepositoryImpl @Inject constructor(
             syncedCount++
         }
 
-        // 2. Push pending activity logs
+        // 2. Push pending activity logs (strict Earlier Timestamp Wins for COMPLETED logs so duplicates never appear!)
         val pendingLogs = choreDao.getLogsBySyncStatus(SyncStatus.PENDING_UPLOAD)
         for (log in pendingLogs) {
-            val syncedLog = log.copy(syncStatus = SyncStatus.SYNCED)
-            firestore.collection("households").document(householdId)
+            val logRef = firestore.collection("households").document(householdId)
                 .collection("activityLogs").document(log.id)
-                .set(FirestoreMappers.logToMap(syncedLog)).await()
-            choreDao.insertLog(syncedLog)
+
+            val winningLog = if (log.action == ActivityAction.COMPLETED.name && log.id.startsWith("done_")) {
+                firestore.runTransaction { tx ->
+                    val snap = tx.get(logRef)
+                    val remote = if (snap.exists()) FirestoreMappers.logFromDoc(snap) else null
+                    val winner = if (remote != null && remote.completedAtTimestamp > 0L && remote.completedAtTimestamp <= log.completedAtTimestamp) {
+                        remote.copy(syncStatus = SyncStatus.SYNCED)
+                    } else {
+                        log.copy(syncStatus = SyncStatus.SYNCED)
+                    }
+                    tx.set(logRef, FirestoreMappers.logToMap(winner))
+                    winner
+                }.await()
+            } else {
+                val syncedLog = log.copy(syncStatus = SyncStatus.SYNCED)
+                logRef.set(FirestoreMappers.logToMap(syncedLog)).await()
+                syncedLog
+            }
+            choreDao.insertLog(winningLog)
         }
 
-        // 3. Pull canonical live chores (only overwrite local if remote is genuinely newer or local is empty)
+        // 3. Pull canonical live chores
         val remoteSnapshots = firestore.collection("households").document(householdId)
             .collection("chores").get().await()
         for (snap in remoteSnapshots.documents) {
             val remote = FirestoreMappers.choreFromDoc(snap) ?: continue
-            val local = choreDao.getChoreById(remote.id)
-            val shouldUpdate = when {
-                local == null -> true
-                local.syncStatus == SyncStatus.SYNCED && remote.lastUpdatedTimestamp > local.lastUpdatedTimestamp -> true
-                local.syncStatus == SyncStatus.PENDING_UPLOAD -> true
-                else -> false
-            }
-            if (shouldUpdate) {
-                val merged = if (local == null || local.syncStatus == SyncStatus.SYNCED) {
-                    remote.copy(syncStatus = SyncStatus.SYNCED)
-                } else {
-                    ConflictResolver.resolve(local, remote).winner
-                }
-                choreDao.upsertChore(merged)
-            }
+            mergeRemoteChoreIntoRoom(remote)
         }
 
-        // 4. Pull remote activity logs
+        // 4. Pull remote activity logs (keeping only earliest completion per chore+cycle)
         val remoteLogs = firestore.collection("households").document(householdId)
-            .collection("activityLogs").limit(200).get().await()
-        val parsedLogs = remoteLogs.documents.mapNotNull { FirestoreMappers.logFromDoc(it) }
-        if (parsedLogs.isNotEmpty()) choreDao.insertLogs(parsedLogs)
+            .collection("activityLogs").limit(250).get().await()
+        for (snap in remoteLogs.documents) {
+            val remote = FirestoreMappers.logFromDoc(snap) ?: continue
+            mergeRemoteLogIntoRoom(remote)
+        }
 
         syncedCount
+    }
+
+    private suspend fun mergeRemoteChoreIntoRoom(remote: ChoreEntity) {
+        val local = choreDao.getChoreById(remote.id)
+        val remoteCompletedEarlier = local != null && local.isCompleted && remote.isCompleted &&
+            (remote.completedAtTimestamp ?: Long.MAX_VALUE) < (local.completedAtTimestamp ?: Long.MAX_VALUE)
+        val shouldUpdate = when {
+            local == null -> true
+            local.syncStatus == SyncStatus.SYNCED && remote.lastUpdatedTimestamp > local.lastUpdatedTimestamp -> true
+            local.syncStatus == SyncStatus.SYNCED && remoteCompletedEarlier -> true
+            local.syncStatus == SyncStatus.PENDING_UPLOAD -> true
+            else -> false
+        }
+        if (shouldUpdate) {
+            val merged = if (local == null || local.syncStatus == SyncStatus.SYNCED) {
+                if (local != null && remoteCompletedEarlier) {
+                    ConflictResolver.resolve(local, remote).winner
+                } else {
+                    remote.copy(syncStatus = SyncStatus.SYNCED)
+                }
+            } else {
+                ConflictResolver.resolve(local, remote).winner
+            }
+            choreDao.upsertChore(merged)
+        }
+    }
+
+    private suspend fun mergeRemoteLogIntoRoom(remote: ChoreLogEntity) {
+        val existing = choreDao.getLogById(remote.id)
+        if (existing == null) {
+            choreDao.insertLog(remote.copy(syncStatus = SyncStatus.SYNCED))
+            return
+        }
+        // For deterministic COMPLETED logs ("done_..."), strictly keep whichever timestamp happened FIRST!
+        if (remote.id.startsWith("done_") && remote.completedAtTimestamp > 0L) {
+            if (remote.completedAtTimestamp < existing.completedAtTimestamp) {
+                choreDao.insertLog(remote.copy(syncStatus = SyncStatus.SYNCED))
+            } else if (existing.syncStatus == SyncStatus.PENDING_UPLOAD && existing.completedAtTimestamp > remote.completedAtTimestamp) {
+                choreDao.insertLog(remote.copy(syncStatus = SyncStatus.SYNCED))
+            }
+        }
     }
 
     suspend fun createHousehold(): Result<String> = runCatching {
@@ -1523,7 +1614,6 @@ class ChoreRepositoryImpl @Inject constructor(
         ).await()
         val name = prefsStore.prefsFlow.first().displayName
         prefsStore.saveHousehold(householdId, code)
-        // Mark all existing local chores for initial upload into the new shared household
         val active = choreDao.getAllChoresSnapshot()
         if (active.isNotEmpty()) {
             choreDao.upsertChores(active.map { it.copy(syncStatus = SyncStatus.PENDING_UPLOAD) })
@@ -1547,10 +1637,11 @@ class ChoreRepositoryImpl @Inject constructor(
     }
 
     suspend fun updateDisplayName(name: String) {
-        val clean = name.trim().ifBlank { "You" }
+        val clean = name.trim()
+        require(clean.isNotBlank()) { "Please enter your name." }
         val prefs = prefsStore.prefsFlow.first()
         val uid = prefs.userId.ifBlank { ensureLocalUserId() }
-        prefsStore.saveUserIdentity(uid, clean)
+        prefsStore.saveUserIdentity(uid, clean, markNameSet = true)
         if (prefs.householdId.isNotBlank()) {
             runCatching {
                 val authUid = ensureAnonymousUser()
@@ -1579,9 +1670,25 @@ class ChoreRepositoryImpl @Inject constructor(
         nowMs: Long,
         paired: Boolean
     ) {
+        val cycleId = scheduleEngine.buildCycleIdentifier(chore, nowMs)
+        // Deterministic ID for COMPLETED logs so two phones finishing the same task produce ONLY ONE (earliest) log!
+        val logId = if (action == ActivityAction.COMPLETED) {
+            "done_\${chore.id}_\$cycleId".replace(Regex("[^a-zA-Z0-9_-]"), "")
+        } else {
+            "act_\${UUID.randomUUID().toString().take(12)}"
+        }
+
+        if (action == ActivityAction.COMPLETED) {
+            val existing = choreDao.getLogById(logId)
+            if (existing != null && existing.completedAtTimestamp > 0L && existing.completedAtTimestamp <= nowMs) {
+                // Earlier completion already recorded — do NOT overwrite with a later duplicate!
+                return
+            }
+        }
+
         choreDao.insertLog(
             ChoreLogEntity(
-                id = "act_\${UUID.randomUUID().toString().take(12)}",
+                id = logId,
                 choreId = chore.id,
                 title = chore.batchLabel ?: chore.title,
                 category = chore.category,
@@ -1589,7 +1696,7 @@ class ChoreRepositoryImpl @Inject constructor(
                 action = action.name,
                 detail = detail,
                 dateKey = scheduleEngine.localDateFromUtc(nowMs).toString(),
-                cycleIdentifier = scheduleEngine.buildCycleIdentifier(chore, nowMs),
+                cycleIdentifier = cycleId,
                 completedByUserId = userId,
                 completedByName = userName,
                 completedAtTimestamp = nowMs,
@@ -1628,7 +1735,7 @@ class ChoreRepositoryImpl @Inject constructor(
         val existing = prefsStore.prefsFlow.first().userId
         if (existing.isNotBlank()) return existing
         val generated = auth.currentUser?.uid ?: "user_\${UUID.randomUUID().toString().take(8)}"
-        prefsStore.saveUserIdentity(generated, "You")
+        prefsStore.saveUserIdentity(generated, "")
         return generated
     }
 
