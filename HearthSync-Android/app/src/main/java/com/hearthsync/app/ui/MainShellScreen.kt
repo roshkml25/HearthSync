@@ -525,7 +525,7 @@ private fun RichChoreCard(
                     enabled = !isLockedByPartner,
                     colors = CheckboxDefaults.colors(
                         disabledCheckedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
-                        disabledCheckmarkColor = MaterialTheme.colorScheme.onPrimary
+                        checkmarkColor = MaterialTheme.colorScheme.onPrimary
                     )
                 )
                 Column(Modifier.weight(1f).padding(top = 10.dp)) {
