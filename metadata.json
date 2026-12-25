@@ -1,0 +1,6 @@
+{
+  "name": "HearthSync",
+  "description": "Collaborative two-user home chores and household management app with offline-first sync, deterministic conflict resolution, and a complete Android Kotlin Jetpack Compose codebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
