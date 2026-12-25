@@ -5,6 +5,7 @@ import {
   CloudOff,
   Code2,
   GitMerge,
+  HardDrive,
   Home,
   Moon,
   Plus,
@@ -14,6 +15,7 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import type { AppView, HouseholdAppState, RecurrenceType, UserId } from './lib/choreTypes';
 import {
   buildFirestoreDocumentId,
@@ -38,6 +40,8 @@ import { AddChoreModal } from './components/AddChoreModal';
 import { SyncLabView } from './components/SyncLabView';
 import { HouseholdView } from './components/HouseholdView';
 import { AndroidCodeView } from './components/AndroidCodeView';
+import { GoogleDriveView } from './components/GoogleDriveView';
+import { clearCachedToken, googleSignIn, initAuth, logout } from './lib/googleAuth';
 
 const STORAGE_KEY = 'hearthsync_state_v1';
 const THEME_KEY = 'hearthsync_theme_v1';
@@ -93,6 +97,14 @@ export default function App() {
   const [addDefaultRecurrence, setAddDefaultRecurrence] = useState<RecurrenceType>('DAILY');
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  // Google Drive Auth state (access token kept strictly in memory)
+  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [needsAuth, setNeedsAuth] = useState(true);
+  const [isSigningInGoogle, setIsSigningInGoogle] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [driveToken, setDriveToken] = useState<string | null>(null);
+
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
@@ -113,6 +125,60 @@ export default function App() {
     setToast(message);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (signedInUser, accessToken) => {
+        setGoogleUser(signedInUser);
+        setDriveToken(accessToken);
+        setNeedsAuth(false);
+        setIsCheckingAuth(false);
+      },
+      () => {
+        setGoogleUser(null);
+        setDriveToken(null);
+        setNeedsAuth(true);
+        setIsCheckingAuth(false);
+      }
+    );
+    return unsubscribe;
+  }, []);
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setIsSigningInGoogle(true);
+    setAuthNotice(null);
+    try {
+      const result = await googleSignIn();
+      setGoogleUser(result.user);
+      setDriveToken(result.accessToken);
+      setNeedsAuth(false);
+      showToast('Connected to Google Drive.');
+    } catch (err) {
+      console.error('Google Sign-In failed:', err);
+      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+    } finally {
+      setIsSigningInGoogle(false);
+    }
+  }, [showToast]);
+
+  const handleGoogleSignOut = useCallback(async () => {
+    try {
+      await logout();
+    } catch {
+      clearCachedToken();
+    }
+    setGoogleUser(null);
+    setDriveToken(null);
+    setNeedsAuth(true);
+    showToast('Disconnected from Google Drive.');
+  }, [showToast]);
+
+  const handleDriveAuthExpired = useCallback(() => {
+    clearCachedToken();
+    setDriveToken(null);
+    setNeedsAuth(true);
+    setAuthNotice('Your Google Drive session expired. Please sign in again.');
   }, []);
 
   // Persist household state safely to localStorage
@@ -451,11 +517,12 @@ export default function App() {
     day: 'numeric',
   });
 
-  const navItems: { id: AppView; label: string; icon: typeof Home }[] = [
-    { id: 'today', label: 'Today', icon: Home },
-    { id: 'sync_lab', label: 'Sync Lab', icon: GitMerge },
-    { id: 'household', label: 'Household', icon: Users },
-    { id: 'android_code', label: 'Android Code', icon: Code2 },
+  const navItems: { id: AppView; label: string; mobileLabel: string; icon: typeof Home }[] = [
+    { id: 'today', label: 'Today', mobileLabel: 'Today', icon: Home },
+    { id: 'sync_lab', label: 'Sync Lab', mobileLabel: 'Sync', icon: GitMerge },
+    { id: 'household', label: 'Household', mobileLabel: 'Home', icon: Users },
+    { id: 'drive', label: 'Drive', mobileLabel: 'Drive', icon: HardDrive },
+    { id: 'android_code', label: 'Android Code', mobileLabel: 'Code', icon: Code2 },
   ];
 
   const openAddModal = (recurrence: RecurrenceType = 'DAILY') => {
@@ -827,13 +894,30 @@ export default function App() {
           />
         )}
 
+        {view === 'drive' && (
+          <GoogleDriveView
+            isCheckingAuth={isCheckingAuth}
+            needsAuth={needsAuth}
+            isSigningIn={isSigningInGoogle}
+            authNotice={authNotice}
+            user={googleUser}
+            token={driveToken}
+            householdState={state}
+            onSignIn={handleGoogleSignIn}
+            onSignOut={handleGoogleSignOut}
+            onAuthExpired={handleDriveAuthExpired}
+            onRestoreState={(restored) => setState(restored)}
+            onNotify={showToast}
+          />
+        )}
+
         {view === 'android_code' && <AndroidCodeView />}
       </main>
 
       {/* Mobile Bottom Tab Bar (56px height -> within 15% mobile sticky cap with 56px header) */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed bottom-0 left-0 right-0 z-30 grid h-14 grid-cols-4 border-t border-[#E5E8E4] bg-white/95 backdrop-blur-md md:hidden dark:border-[#222926] dark:bg-[#121614]/95"
+        className="fixed bottom-0 left-0 right-0 z-30 grid h-14 grid-cols-5 border-t border-[#E5E8E4] bg-white/95 backdrop-blur-md md:hidden dark:border-[#222926] dark:bg-[#121614]/95"
       >
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -851,7 +935,7 @@ export default function App() {
               }`}
             >
               <Icon className="h-5 w-5" aria-hidden="true" />
-              <span className="truncate">{item.id === 'android_code' ? 'Code' : item.label}</span>
+              <span className="truncate">{item.mobileLabel}</span>
             </button>
           );
         })}

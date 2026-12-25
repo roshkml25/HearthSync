@@ -140,10 +140,31 @@ include(":app")
 `,
   },
   {
+    path: 'gradle.properties',
+    group: 'Gradle & Config',
+    language: 'toml',
+    summary: 'Required Gradle flags enabling AndroidX, JVM memory limit, and non-transitive R classes.',
+    content: `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+`,
+  },
+  {
+    path: 'app/proguard-rules.pro',
+    group: 'Gradle & Config',
+    language: 'toml',
+    summary: 'Keep rules for Room entities, kotlinx.serialization, and Firestore DTOs.',
+    content: `-keepattributes *Annotation*, Signature
+-keepclassmembers class com.hearthsync.app.data.local.entity.** { *; }
+-keepclassmembers class com.hearthsync.app.data.remote.** { *; }
+`,
+  },
+  {
     path: 'app/build.gradle.kts',
     group: 'Gradle & Config',
     language: 'kotlin',
-    summary: 'App-level Gradle config with Compose, Hilt, Room (KSP), DataStore, WorkManager, Firebase Spark & tests.',
+    summary: 'App-level Gradle config (v1.2.0, modern compilerOptions, Compose, Hilt, Room, WorkManager, Firebase Spark).',
     content: `plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -162,8 +183,8 @@ android {
         applicationId = "com.hearthsync.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -187,10 +208,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -200,6 +217,12 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -267,17 +290,21 @@ dependencies {
     path: 'app/src/main/AndroidManifest.xml',
     group: 'Gradle & Config',
     language: 'xml',
-    summary: 'Permissions, Hilt Application, and disabled default WorkManager initializer.',
+    summary: 'Permissions, adaptive launcher icon, FileProvider for in-app APK updates, and WorkManager setup.',
     content: `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Allows in-app self-update APK installation with user confirmation -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:name=".HearthSyncApp"
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="HearthSync"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
@@ -292,6 +319,17 @@ dependencies {
             </intent-filter>
         </activity>
 
+        <!-- FileProvider used by the in-app updater to install downloaded APKs safely -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- Custom HiltWorkerFactory configuration -->
         <provider
             android:name="androidx.startup.InitializationProvider"
@@ -305,6 +343,98 @@ dependencies {
         </provider>
     </application>
 </manifest>
+`,
+  },
+  {
+    path: 'app/src/main/res/xml/file_paths.xml',
+    group: 'Gradle & Config',
+    language: 'xml',
+    summary: 'FileProvider paths exposing downloaded APK updates securely.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="updates" path="Download/" />
+    <cache-path name="apk_cache" path="/" />
+</paths>
+`,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_launcher_background.xml',
+    group: 'Gradle & Config',
+    language: 'xml',
+    summary: 'Botanical Forest Sage background layer for HearthSync adaptive app icon.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#1F6F5B"
+        android:pathData="M0,0h108v108h-108z" />
+    <path
+        android:fillColor="#175949"
+        android:pathData="M0,70 C32,58 72,82 108,66 L108,108 L0,108 Z" />
+</vector>
+`,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_launcher_foreground.xml',
+    group: 'Gradle & Config',
+    language: 'xml',
+    summary: 'HearthSync home-roof + checkmark vector emblem for adaptive app icon.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Roof -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M29,52 L54,31 L79,52" />
+    <!-- House walls -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.16"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="5"
+        android:strokeLineJoin="round"
+        android:pathData="M35,49 L35,76 L73,76 L73,49" />
+    <!-- Checkmark inside home -->
+    <path
+        android:strokeColor="#A7F3D0"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M44,61 L51,68 L65,53" />
+</vector>
+`,
+  },
+  {
+    path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
+    group: 'Gradle & Config',
+    language: 'xml',
+    summary: 'Adaptive square/squircle launcher icon manifest.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>
+`,
+  },
+  {
+    path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml',
+    group: 'Gradle & Config',
+    language: 'xml',
+    summary: 'Adaptive round launcher icon manifest.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>
 `,
   },
 ];

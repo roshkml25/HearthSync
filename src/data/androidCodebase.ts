@@ -21,12 +21,16 @@ export const CODE_GROUPS: AndroidSourceFile['group'][] = [
   'Setup Guide',
 ];
 
-export async function downloadAndroidProjectZip(): Promise<void> {
+export async function buildAndroidProjectZipBlob(): Promise<Blob> {
   const zip = new JSZip();
   for (const file of ANDROID_CODEBASE) {
     zip.file(`HearthSync-Android/${file.path}`, file.content);
   }
-  const blob = await zip.generateAsync({ type: 'blob' });
+  return zip.generateAsync({ type: 'blob' });
+}
+
+export async function downloadAndroidProjectZip(): Promise<void> {
+  const blob = await buildAndroidProjectZipBlob();
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;

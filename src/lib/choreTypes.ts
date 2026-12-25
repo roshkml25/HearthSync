@@ -4,7 +4,7 @@ export type SyncStatus = 'SYNCED' | 'PENDING_UPLOAD';
 
 export type UserId = 'user_a' | 'user_b';
 
-export type AppView = 'today' | 'sync_lab' | 'household' | 'android_code';
+export type AppView = 'today' | 'sync_lab' | 'household' | 'drive' | 'android_code';
 
 export interface SubTask {
   id: string;
