@@ -1,0 +1,21 @@
+# Android local & build files (never commit or overwrite on git pull)
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# Secrets & signing keys (keep strictly local on your machine)
+app/google-services.json
+*.jks
+*.keystore
+keystore.properties
+
+# Generated release binaries
+*.apk
+*.aab

@@ -155,8 +155,18 @@ export default function App() {
       setNeedsAuth(false);
       showToast('Connected to Google Drive.');
     } catch (err) {
-      console.error('Google Sign-In failed:', err);
-      setAuthNotice('Sign-in was cancelled or blocked. Please allow pop-ups and try again.');
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthNotice('Sign-in was cancelled. Click Sign in with Google whenever you are ready.');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthNotice('Pop-up was blocked by your browser. Please allow pop-ups for this site and try again.');
+      } else {
+        setAuthNotice('Unable to complete Google Sign-In. Please try again.');
+        console.warn('Google Sign-In error:', code || err);
+      }
     } finally {
       setIsSigningInGoogle(false);
     }

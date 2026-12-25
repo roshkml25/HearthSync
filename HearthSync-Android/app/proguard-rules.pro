@@ -1,0 +1,3 @@
+-keepattributes *Annotation*, Signature
+-keepclassmembers class com.hearthsync.app.data.local.entity.** { *; }
+-keepclassmembers class com.hearthsync.app.data.remote.** { *; }
