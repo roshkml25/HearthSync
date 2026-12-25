@@ -1,19 +1,23 @@
 package com.hearthsync.app.data.remote
 
 import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.google.firebase.firestore.FirebaseFirestore
 import com.hearthsync.app.BuildConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -65,8 +69,15 @@ class AppUpdateManager @Inject constructor(
         UpdateCheckResult.Error("Could not check for updates right now. Check your internet connection.")
     }
 
-    /** Downloads the APK via Android DownloadManager and launches the system installer once complete. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activePollJob: Job? = null
+
+    /**
+     * Downloads the APK via Android DownloadManager and polls progress reliably on all Android versions
+     * (avoids Android 13+ RECEIVER_NOT_EXPORTED silently blocking ACTION_DOWNLOAD_COMPLETE).
+     */
     fun downloadAndInstall(release: AppReleaseInfo, onStatus: (String) -> Unit) {
+        activePollJob?.cancel()
         runCatching {
             val fileName = "HearthSync-${release.versionName}.apk".replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val targetFile = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), fileName)
@@ -81,36 +92,74 @@ class AppUpdateManager @Inject constructor(
                 .setMimeType("application/vnd.android.package-archive")
 
             val downloadId = dm.enqueue(request)
-            onStatus("Downloading ${release.versionName}...")
+            onStatus("Starting download for ${release.versionName}...")
 
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(ctx: Context?, intent: Intent?) {
-                    val id = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
-                    if (id == downloadId) {
-                        runCatching { context.unregisterReceiver(this) }
-                        val query = DownloadManager.Query().setFilterById(downloadId)
-                        val cursor = dm.query(query)
-                        val succeeded = cursor?.use { c ->
-                            if (c.moveToFirst()) {
-                                val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                                statusIdx >= 0 && c.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL
-                            } else false
-                        } ?: false
-                        if (!succeeded) {
-                            onStatus("Download failed. Verify the APK URL is a direct HTTPS file link.")
-                            return
+            activePollJob = scope.launch {
+                val query = DownloadManager.Query().setFilterById(downloadId)
+                while (true) {
+                    delay(600L)
+                    val cursor = runCatching { dm.query(query) }.getOrNull()
+                    var done = false
+                    cursor?.use { c ->
+                        if (!c.moveToFirst()) {
+                            done = true
+                            withContext(Dispatchers.Main) {
+                                onStatus("Download was cancelled. Tap Update Now to retry.")
+                            }
+                            return@use
                         }
-                        launchInstaller(targetFile, release.versionName, onStatus)
+                        val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                        val bytesIdx = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                        val totalIdx = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                        val reasonIdx = c.getColumnIndex(DownloadManager.COLUMN_REASON)
+
+                        val status = if (statusIdx >= 0) c.getInt(statusIdx) else DownloadManager.STATUS_PENDING
+                        val downloaded = if (bytesIdx >= 0) c.getLong(bytesIdx) else 0L
+                        val total = if (totalIdx >= 0) c.getLong(totalIdx) else -1L
+                        val reason = if (reasonIdx >= 0) c.getInt(reasonIdx) else 0
+
+                        when (status) {
+                            DownloadManager.STATUS_RUNNING -> {
+                                val msg = if (total > 0L) {
+                                    val pct = ((downloaded * 100L) / total).coerceIn(0L, 100L)
+                                    "Downloading ${release.versionName}... $pct%"
+                                } else {
+                                    val kb = downloaded / 1024L
+                                    "Downloading ${release.versionName}... ${kb} KB"
+                                }
+                                withContext(Dispatchers.Main) { onStatus(msg) }
+                            }
+                            DownloadManager.STATUS_PAUSED -> {
+                                withContext(Dispatchers.Main) {
+                                    onStatus("Download paused (waiting for network)...")
+                                }
+                            }
+                            DownloadManager.STATUS_PENDING -> {
+                                withContext(Dispatchers.Main) {
+                                    onStatus("Queued download for ${release.versionName}...")
+                                }
+                            }
+                            DownloadManager.STATUS_SUCCESSFUL -> {
+                                done = true
+                                withContext(Dispatchers.Main) {
+                                    if (targetFile.exists() && targetFile.length() < 100_000L) {
+                                        onStatus("Invalid APK file (check that the GitHub Release URL is public and direct).")
+                                    } else {
+                                        launchInstaller(targetFile, release.versionName, onStatus)
+                                    }
+                                }
+                            }
+                            DownloadManager.STATUS_FAILED -> {
+                                done = true
+                                withContext(Dispatchers.Main) {
+                                    onStatus("Download failed (code $reason). Make sure the GitHub repo is Public and the APK link is direct.")
+                                }
+                            }
+                        }
                     }
+                    if (done) break
                 }
             }
-
-            ContextCompat.registerReceiver(
-                context,
-                receiver,
-                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
         }.onFailure {
             onStatus("Download failed: ${it.localizedMessage ?: "unknown error"}")
         }

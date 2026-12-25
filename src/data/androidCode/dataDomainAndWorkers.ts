@@ -958,23 +958,27 @@ class NetworkMonitor @Inject constructor(
     path: 'app/src/main/java/com/hearthsync/app/data/remote/AppUpdateManager.kt',
     group: 'Domain & Sync',
     language: 'kotlin',
-    summary: 'In-app Play Store-style self-updater verifying download success before launching installer.',
+    summary: 'In-app Play Store-style self-updater with live DownloadManager progress polling (fixes Android 13+ hang).',
     content: `package com.hearthsync.app.data.remote
 
 import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.google.firebase.firestore.FirebaseFirestore
 import com.hearthsync.app.BuildConfig
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -1026,8 +1030,15 @@ class AppUpdateManager @Inject constructor(
         UpdateCheckResult.Error("Could not check for updates right now. Check your internet connection.")
     }
 
-    /** Downloads the APK via Android DownloadManager and launches the system installer once complete. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activePollJob: Job? = null
+
+    /**
+     * Downloads the APK via Android DownloadManager and polls progress reliably on all Android versions
+     * (avoids Android 13+ RECEIVER_NOT_EXPORTED silently blocking ACTION_DOWNLOAD_COMPLETE).
+     */
     fun downloadAndInstall(release: AppReleaseInfo, onStatus: (String) -> Unit) {
+        activePollJob?.cancel()
         runCatching {
             val fileName = "HearthSync-\${release.versionName}.apk".replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val targetFile = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), fileName)
@@ -1042,36 +1053,74 @@ class AppUpdateManager @Inject constructor(
                 .setMimeType("application/vnd.android.package-archive")
 
             val downloadId = dm.enqueue(request)
-            onStatus("Downloading \${release.versionName}...")
+            onStatus("Starting download for \${release.versionName}...")
 
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(ctx: Context?, intent: Intent?) {
-                    val id = intent?.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L) ?: -1L
-                    if (id == downloadId) {
-                        runCatching { context.unregisterReceiver(this) }
-                        val query = DownloadManager.Query().setFilterById(downloadId)
-                        val cursor = dm.query(query)
-                        val succeeded = cursor?.use { c ->
-                            if (c.moveToFirst()) {
-                                val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                                statusIdx >= 0 && c.getInt(statusIdx) == DownloadManager.STATUS_SUCCESSFUL
-                            } else false
-                        } ?: false
-                        if (!succeeded) {
-                            onStatus("Download failed. Verify the APK URL is a direct HTTPS file link.")
-                            return
+            activePollJob = scope.launch {
+                val query = DownloadManager.Query().setFilterById(downloadId)
+                while (true) {
+                    delay(600L)
+                    val cursor = runCatching { dm.query(query) }.getOrNull()
+                    var done = false
+                    cursor?.use { c ->
+                        if (!c.moveToFirst()) {
+                            done = true
+                            withContext(Dispatchers.Main) {
+                                onStatus("Download was cancelled. Tap Update Now to retry.")
+                            }
+                            return@use
                         }
-                        launchInstaller(targetFile, release.versionName, onStatus)
+                        val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                        val bytesIdx = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                        val totalIdx = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                        val reasonIdx = c.getColumnIndex(DownloadManager.COLUMN_REASON)
+
+                        val status = if (statusIdx >= 0) c.getInt(statusIdx) else DownloadManager.STATUS_PENDING
+                        val downloaded = if (bytesIdx >= 0) c.getLong(bytesIdx) else 0L
+                        val total = if (totalIdx >= 0) c.getLong(totalIdx) else -1L
+                        val reason = if (reasonIdx >= 0) c.getInt(reasonIdx) else 0
+
+                        when (status) {
+                            DownloadManager.STATUS_RUNNING -> {
+                                val msg = if (total > 0L) {
+                                    val pct = ((downloaded * 100L) / total).coerceIn(0L, 100L)
+                                    "Downloading \${release.versionName}... \$pct%"
+                                } else {
+                                    val kb = downloaded / 1024L
+                                    "Downloading \${release.versionName}... \${kb} KB"
+                                }
+                                withContext(Dispatchers.Main) { onStatus(msg) }
+                            }
+                            DownloadManager.STATUS_PAUSED -> {
+                                withContext(Dispatchers.Main) {
+                                    onStatus("Download paused (waiting for network)...")
+                                }
+                            }
+                            DownloadManager.STATUS_PENDING -> {
+                                withContext(Dispatchers.Main) {
+                                    onStatus("Queued download for \${release.versionName}...")
+                                }
+                            }
+                            DownloadManager.STATUS_SUCCESSFUL -> {
+                                done = true
+                                withContext(Dispatchers.Main) {
+                                    if (targetFile.exists() && targetFile.length() < 100_000L) {
+                                        onStatus("Invalid APK file (check that the GitHub Release URL is public and direct).")
+                                    } else {
+                                        launchInstaller(targetFile, release.versionName, onStatus)
+                                    }
+                                }
+                            }
+                            DownloadManager.STATUS_FAILED -> {
+                                done = true
+                                withContext(Dispatchers.Main) {
+                                    onStatus("Download failed (code \$reason). Make sure the GitHub repo is Public and the APK link is direct.")
+                                }
+                            }
+                        }
                     }
+                    if (done) break
                 }
             }
-
-            ContextCompat.registerReceiver(
-                context,
-                receiver,
-                IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
         }.onFailure {
             onStatus("Download failed: \${it.localizedMessage ?: "unknown error"}")
         }
@@ -1176,22 +1225,34 @@ class ChoreRepositoryImpl @Inject constructor(
 
     /**
      * Real-time Firestore sync listeners for BOTH chores and activityLogs.
-     * Any completion, edit, delete, or subtask change on Phone 1 arrives on Phone 2 within ~1 second!
+     * Automatically retries if auth isn't ready yet so changes arrive within ~1 second!
      */
     fun observeRealtimeHouseholdSync(householdId: String): Flow<Unit> = callbackFlow {
         if (householdId.isBlank()) {
             close()
             return@callbackFlow
         }
+        var closed = false
         var choresReg: com.google.firebase.firestore.ListenerRegistration? = null
         var logsReg: com.google.firebase.firestore.ListenerRegistration? = null
 
-        launch(Dispatchers.IO) {
-            runCatching { ensureAnonymousUser() }
+        fun attachListeners() {
+            if (closed) return
+            choresReg?.remove()
+            logsReg?.remove()
             val hhRef = firestore.collection("households").document(householdId)
 
             choresReg = hhRef.collection("chores").addSnapshotListener { snap, err ->
-                if (err != null || snap == null) return@addSnapshotListener
+                if (closed) return@addSnapshotListener
+                if (err != null) {
+                    launch(Dispatchers.IO) {
+                        kotlinx.coroutines.delay(2500L)
+                        runCatching { ensureAnonymousUser() }
+                        if (!closed) attachListeners()
+                    }
+                    return@addSnapshotListener
+                }
+                if (snap == null) return@addSnapshotListener
                 launch(Dispatchers.IO) {
                     for (doc in snap.documents) {
                         val remote = FirestoreMappers.choreFromDoc(doc) ?: continue
@@ -1202,7 +1263,7 @@ class ChoreRepositoryImpl @Inject constructor(
             }
 
             logsReg = hhRef.collection("activityLogs").limit(250).addSnapshotListener { snap, err ->
-                if (err != null || snap == null) return@addSnapshotListener
+                if (closed || err != null || snap == null) return@addSnapshotListener
                 launch(Dispatchers.IO) {
                     for (doc in snap.documents) {
                         val remote = FirestoreMappers.logFromDoc(doc) ?: continue
@@ -1213,7 +1274,13 @@ class ChoreRepositoryImpl @Inject constructor(
             }
         }
 
+        launch(Dispatchers.IO) {
+            runCatching { ensureAnonymousUser() }
+            attachListeners()
+        }
+
         awaitClose {
+            closed = true
             choresReg?.remove()
             logsReg?.remove()
         }
@@ -1237,6 +1304,20 @@ class ChoreRepositoryImpl @Inject constructor(
             val userName = prefs.displayName.ifBlank { "You" }
             val current = choreDao.getChoreById(choreId) ?: error("Chore not found: $choreId")
             val nextCompleted = !current.isCompleted
+
+            // Ownership lock: one partner cannot uncheck work marked complete by the other partner!
+            if (!nextCompleted) {
+                if (!current.completedByUserId.isNullOrBlank() && current.completedByUserId != userId) {
+                    error("Completed by \${current.completedByName ?: "your partner"} — only they can uncheck it.")
+                }
+                val partnerSub = current.subTasks.firstOrNull {
+                    it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != userId
+                }
+                if (partnerSub != null) {
+                    error("\${partnerSub.completedByName ?: "Your partner"} already completed part of this chore.")
+                }
+            }
+
             val todayKey = scheduleEngine.localDateFromUtc(nowMs).toString()
             val paired = prefs.householdId.isNotBlank()
 
@@ -1250,12 +1331,16 @@ class ChoreRepositoryImpl @Inject constructor(
                 pendingUncheck = !nextCompleted,
                 syncStatus = if (paired) SyncStatus.PENDING_UPLOAD else SyncStatus.SYNCED,
                 subTasks = current.subTasks.map {
-                    it.copy(
-                        isCompleted = nextCompleted,
-                        completedByUserId = if (nextCompleted) userId else null,
-                        completedByName = if (nextCompleted) userName else null,
-                        completedAtTimestamp = if (nextCompleted) nowMs else null
-                    )
+                    if (nextCompleted && it.isCompleted) {
+                        it // Preserve original completer on already-checked subtasks
+                    } else {
+                        it.copy(
+                            isCompleted = nextCompleted,
+                            completedByUserId = if (nextCompleted) userId else null,
+                            completedByName = if (nextCompleted) userName else null,
+                            completedAtTimestamp = if (nextCompleted) nowMs else null
+                        )
+                    }
                 }
             )
             choreDao.upsertChore(updated)
@@ -1282,7 +1367,23 @@ class ChoreRepositoryImpl @Inject constructor(
         val current = choreDao.getChoreById(choreId) ?: error("Chore not found: $choreId")
         val targetIndex = current.subTasks.indexOfFirst { it.id == subTaskId }
         if (targetIndex == -1) return@runCatching current
-        val nextVal = !current.subTasks[targetIndex].isCompleted
+        val targetSub = current.subTasks[targetIndex]
+        val nextVal = !targetSub.isCompleted
+
+        // Ownership lock: one partner cannot uncheck a subtask/stage completed by the other!
+        if (!nextVal) {
+            if (current.recurrenceType == RecurrenceType.PIPELINE) {
+                val lockedStage = current.subTasks.drop(targetIndex).firstOrNull {
+                    it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != userId
+                }
+                if (lockedStage != null) {
+                    error("\${lockedStage.title} was completed by \${lockedStage.completedByName ?: "your partner"} — only they can uncheck it.")
+                }
+            } else if (!targetSub.completedByUserId.isNullOrBlank() && targetSub.completedByUserId != userId) {
+                error("Completed by \${targetSub.completedByName ?: "your partner"} — only they can uncheck it.")
+            }
+        }
+
         val todayKey = scheduleEngine.localDateFromUtc(nowMs).toString()
         val paired = prefs.householdId.isNotBlank()
 
@@ -1311,16 +1412,16 @@ class ChoreRepositoryImpl @Inject constructor(
         val updated = current.copy(
             subTasks = nextSubs,
             isCompleted = allDone,
-            completedByUserId = if (allDone) userId else null,
-            completedByName = if (allDone) userName else null,
-            completedAtTimestamp = if (allDone) nowMs else null,
+            completedByUserId = if (allDone) (current.completedByUserId ?: userId) else null,
+            completedByName = if (allDone) (current.completedByName ?: userName) else null,
+            completedAtTimestamp = if (allDone) (current.completedAtTimestamp ?: nowMs) else null,
             lastUpdatedTimestamp = nowMs,
             lastCompletedDateKey = if (allDone) todayKey else null,
             pendingUncheck = !allDone,
             syncStatus = if (paired) SyncStatus.PENDING_UPLOAD else SyncStatus.SYNCED
         )
         choreDao.upsertChore(updated)
-        val stageTitle = current.subTasks[targetIndex].title
+        val stageTitle = targetSub.title
         insertActivityLog(
             chore = updated,
             action = if (nextVal) ActivityAction.SUBTASK_COMPLETED else ActivityAction.SUBTASK_UNCHECKED,
@@ -1442,13 +1543,23 @@ class ChoreRepositoryImpl @Inject constructor(
         updated
     }
 
-    /** Soft-deletes ANY chore using a tombstone so it stays deleted and removes on partner's phone too. */
+    /** Soft-deletes a chore unless the other partner already completed it (or any of its subtasks). */
     suspend fun deleteChore(choreId: String, nowMs: Long = System.currentTimeMillis()): Result<Unit> = runCatching {
         val prefs = prefsStore.prefsFlow.first()
         val userId = prefs.userId.ifBlank { ensureLocalUserId() }
         val userName = prefs.displayName.ifBlank { "You" }
         val paired = prefs.householdId.isNotBlank()
         val existing = choreDao.getChoreById(choreId) ?: return@runCatching
+
+        if (existing.isCompleted && !existing.completedByUserId.isNullOrBlank() && existing.completedByUserId != userId) {
+            error("Cannot remove a chore completed by \${existing.completedByName ?: "your partner"}.")
+        }
+        val partnerSub = existing.subTasks.firstOrNull {
+            it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != userId
+        }
+        if (partnerSub != null) {
+            error("Cannot remove — \${partnerSub.completedByName ?: "your partner"} already completed part of this chore.")
+        }
 
         val tombstone = existing.copy(
             isDeleted = true,
@@ -1465,6 +1576,54 @@ class ChoreRepositoryImpl @Inject constructor(
             nowMs = nowMs,
             paired = paired
         )
+    }
+
+    /** Fast direct Firestore push right after any local tap so partner sees updates in <0.5s (no WorkManager delay!). */
+    suspend fun pushChoreImmediately(choreId: String): Result<Unit> = runCatching {
+        val householdId = prefsStore.prefsFlow.first().householdId
+        if (householdId.isBlank()) return@runCatching
+        ensureAnonymousUser()
+
+        val local = choreDao.getChoreById(choreId) ?: return@runCatching
+        val docRef = firestore.collection("households").document(householdId)
+            .collection("chores").document(local.id)
+
+        val resolvedWinner = firestore.runTransaction { tx ->
+            val snapshot = tx.get(docRef)
+            val winner = if (!snapshot.exists()) {
+                local.copy(syncStatus = SyncStatus.SYNCED)
+            } else {
+                val remote = FirestoreMappers.choreFromDoc(snapshot)
+                if (remote != null) ConflictResolver.resolve(local, remote).winner else local.copy(syncStatus = SyncStatus.SYNCED)
+            }
+            tx.set(docRef, FirestoreMappers.choreToMap(winner))
+            winner
+        }.await()
+        choreDao.upsertChore(resolvedWinner)
+
+        val pendingLogs = choreDao.getLogsBySyncStatus(SyncStatus.PENDING_UPLOAD)
+        for (log in pendingLogs) {
+            val logRef = firestore.collection("households").document(householdId)
+                .collection("activityLogs").document(log.id)
+            val winningLog = if (log.action == ActivityAction.COMPLETED.name && log.id.startsWith("done_")) {
+                firestore.runTransaction { tx ->
+                    val snap = tx.get(logRef)
+                    val remote = if (snap.exists()) FirestoreMappers.logFromDoc(snap) else null
+                    val winner = if (remote != null && remote.completedAtTimestamp > 0L && remote.completedAtTimestamp <= log.completedAtTimestamp) {
+                        remote.copy(syncStatus = SyncStatus.SYNCED)
+                    } else {
+                        log.copy(syncStatus = SyncStatus.SYNCED)
+                    }
+                    tx.set(logRef, FirestoreMappers.logToMap(winner))
+                    winner
+                }.await()
+            } else {
+                val syncedLog = log.copy(syncStatus = SyncStatus.SYNCED)
+                logRef.set(FirestoreMappers.logToMap(syncedLog)).await()
+                syncedLog
+            }
+            choreDao.insertLog(winningLog)
+        }
     }
 
     /** Permanently clears all old activity logs locally AND in Firebase (when paired). */
@@ -1567,11 +1726,26 @@ class ChoreRepositoryImpl @Inject constructor(
         val local = choreDao.getChoreById(remote.id)
         val remoteCompletedEarlier = local != null && local.isCompleted && remote.isCompleted &&
             (remote.completedAtTimestamp ?: Long.MAX_VALUE) < (local.completedAtTimestamp ?: Long.MAX_VALUE)
+        val contentChanged = local == null ||
+            local.isCompleted != remote.isCompleted ||
+            local.isDeleted != remote.isDeleted ||
+            local.subTasks != remote.subTasks ||
+            local.title != remote.title ||
+            local.description != remote.description ||
+            local.completedByUserId != remote.completedByUserId ||
+            local.completedByName != remote.completedByName
+        val remoteNewlyCompleted = local != null && !local.isCompleted && remote.isCompleted && !local.pendingUncheck
+        val remoteNewlyDeleted = local != null && !local.isDeleted && remote.isDeleted
         val shouldUpdate = when {
             local == null -> true
-            local.syncStatus == SyncStatus.SYNCED && remote.lastUpdatedTimestamp > local.lastUpdatedTimestamp -> true
-            local.syncStatus == SyncStatus.SYNCED && remoteCompletedEarlier -> true
             local.syncStatus == SyncStatus.PENDING_UPLOAD -> true
+            !contentChanged -> false
+            local.syncStatus == SyncStatus.SYNCED && (
+                remote.lastUpdatedTimestamp > local.lastUpdatedTimestamp ||
+                    remoteCompletedEarlier ||
+                    remoteNewlyCompleted ||
+                    remoteNewlyDeleted
+                ) -> true
             else -> false
         }
         if (shouldUpdate) {

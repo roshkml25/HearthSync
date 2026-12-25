@@ -260,14 +260,14 @@ class MainViewModel @Inject constructor(
             } else {
                 repository.updateChore(d.editingChoreId, d.title, d.category, d.description, d.type, subs)
             }
-            result.onSuccess {
+            result.onSuccess { saved ->
                 toastFlow.value = if (d.editingChoreId == null) {
                     if (d.type == RecurrenceType.PIPELINE) "Started new laundry batch." else "Added \"${d.title.trim()}\""
                 } else {
                     "Updated \"${d.title.trim()}\""
                 }
                 choreDraftFlow.value = ChoreDraft()
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
+                if (uiState.value.isPaired) pushOrQueue(saved.id)
                 onSuccess()
             }.onFailure {
                 toastFlow.value = it.message ?: "Enter a chore name."
@@ -281,8 +281,8 @@ class MainViewModel @Inject constructor(
         lastTapMs[choreId] = now
         viewModelScope.launch {
             repository.toggleChoreLocal(choreId, now).onSuccess {
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }.onFailure { toastFlow.value = "Could not update chore." }
+                if (uiState.value.isPaired) pushOrQueue(choreId)
+            }.onFailure { toastFlow.value = it.message ?: "Could not update chore." }
         }
     }
 
@@ -293,8 +293,8 @@ class MainViewModel @Inject constructor(
         lastTapMs[key] = now
         viewModelScope.launch {
             repository.toggleSubTaskLocal(choreId, subTaskId, now).onSuccess {
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }
+                if (uiState.value.isPaired) pushOrQueue(choreId)
+            }.onFailure { toastFlow.value = it.message ?: "Could not update subtask." }
         }
     }
 
@@ -302,8 +302,16 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             repository.deleteChore(choreId).onSuccess {
                 toastFlow.value = "Chore removed."
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }
+                if (uiState.value.isPaired) pushOrQueue(choreId)
+            }.onFailure { toastFlow.value = it.message ?: "Could not remove chore." }
+        }
+    }
+
+    /** Push straight to Firestore right away (~200ms); fall back to WorkManager only if offline/failed. */
+    private fun pushOrQueue(choreId: String) {
+        viewModelScope.launch {
+            repository.pushChoreImmediately(choreId)
+                .onFailure { SyncChoresWorker.enqueue(context) }
         }
     }
 

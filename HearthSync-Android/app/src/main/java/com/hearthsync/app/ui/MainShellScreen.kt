@@ -415,6 +415,7 @@ private fun TodayTab(
             items(state.todayPriority, key = { it.id }) { chore ->
                 RichChoreCard(
                     chore = chore,
+                    currentUserId = state.prefs.userId,
                     onToggle = {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         onToggleChore(chore.id)
@@ -447,6 +448,7 @@ private fun TodayTab(
         items(state.laundryPipelines, key = { it.id }) { batch ->
             LaundryCard(
                 batch = batch,
+                currentUserId = state.prefs.userId,
                 onToggleStage = { subId ->
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleSubTask(batch.id, subId)
@@ -468,6 +470,7 @@ private fun TodayTab(
         items(state.weekendChores, key = { it.id }) { chore ->
             RichChoreCard(
                 chore = chore,
+                currentUserId = state.prefs.userId,
                 onToggle = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleChore(chore.id)
@@ -487,6 +490,7 @@ private fun TodayTab(
 @Composable
 private fun RichChoreCard(
     chore: ChoreEntity,
+    currentUserId: String,
     onToggle: () -> Unit,
     onToggleSub: (String) -> Unit,
     onEdit: () -> Unit,
@@ -495,6 +499,14 @@ private fun RichChoreCard(
     var expanded by remember(chore.id) { mutableStateOf(chore.id == "dusting" || chore.id == "eod_sink_check") }
     var menuOpen by remember { mutableStateOf(false) }
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+    val isLockedByPartner = chore.isCompleted &&
+        !chore.completedByUserId.isNullOrBlank() &&
+        chore.completedByUserId != currentUserId
+    val partnerSub = chore.subTasks.firstOrNull {
+        it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != currentUserId
+    }
+    val deleteLocked = isLockedByPartner || partnerSub != null
+    val lockOwnerName = (if (isLockedByPartner) chore.completedByName else partnerSub?.completedByName) ?: "Partner"
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -507,7 +519,15 @@ private fun RichChoreCard(
                 modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.Top
             ) {
-                Checkbox(checked = chore.isCompleted, onCheckedChange = { onToggle() })
+                Checkbox(
+                    checked = chore.isCompleted,
+                    onCheckedChange = { onToggle() },
+                    enabled = !isLockedByPartner,
+                    colors = CheckboxDefaults.colors(
+                        disabledCheckedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                        disabledCheckmarkColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                )
                 Column(Modifier.weight(1f).padding(top = 10.dp)) {
                     Text(
                         text = chore.title,
@@ -533,12 +553,17 @@ private fun RichChoreCard(
                     }
                     if (chore.isCompleted && chore.completedAtTimestamp != null) {
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Done by ${chore.completedByName ?: "You"} · ${timeFmt.format(Date(chore.completedAtTimestamp))}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (isLockedByPartner) {
+                                Icon(Icons.Rounded.Lock, contentDescription = "Locked by partner", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(13.dp))
+                            }
+                            Text(
+                                "Done by ${chore.completedByName ?: "You"} · ${timeFmt.format(Date(chore.completedAtTimestamp))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
                 if (chore.subTasks.isNotEmpty()) {
@@ -556,11 +581,20 @@ private fun RichChoreCard(
                             leadingIcon = { Icon(Icons.Rounded.Edit, null) },
                             onClick = { menuOpen = false; onEdit() }
                         )
-                        DropdownMenuItem(
-                            text = { Text("Remove chore", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
-                            onClick = { menuOpen = false; onDelete() }
-                        )
+                        if (deleteLocked) {
+                            DropdownMenuItem(
+                                text = { Text("Locked by $lockOwnerName", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                enabled = false,
+                                onClick = { menuOpen = false }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Remove chore", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                                onClick = { menuOpen = false; onDelete() }
+                            )
+                        }
                     }
                 }
             }
@@ -569,8 +603,11 @@ private fun RichChoreCard(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                     chore.subTasks.forEach { sub ->
+                        val subLocked = sub.isCompleted &&
+                            !sub.completedByUserId.isNullOrBlank() &&
+                            sub.completedByUserId != currentUserId
                         Row(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onToggleSub(sub.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = !subLocked) { onToggleSub(sub.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -586,6 +623,10 @@ private fun RichChoreCard(
                                 modifier = Modifier.weight(1f),
                                 textDecoration = if (sub.isCompleted) TextDecoration.LineThrough else TextDecoration.None
                             )
+                            if (subLocked) {
+                                Icon(Icons.Rounded.Lock, contentDescription = "Locked", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
                             if (sub.isCompleted && sub.completedAtTimestamp != null) {
                                 Text(timeFmt.format(Date(sub.completedAtTimestamp)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -598,11 +639,20 @@ private fun RichChoreCard(
 }
 
 @Composable
-private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun LaundryCard(
+    batch: ChoreEntity,
+    currentUserId: String,
+    onToggleStage: (String) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
     val done = batch.subTasks.count { it.isCompleted }
     val total = batch.subTasks.size.coerceAtLeast(1)
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
     var menuOpen by remember { mutableStateOf(false) }
+    val partnerStage = batch.subTasks.firstOrNull {
+        it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != currentUserId
+    }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -626,11 +676,20 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
                             leadingIcon = { Icon(Icons.Rounded.Edit, null) },
                             onClick = { menuOpen = false; onEdit() }
                         )
-                        DropdownMenuItem(
-                            text = { Text("Remove batch", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
-                            onClick = { menuOpen = false; onDelete() }
-                        )
+                        if (partnerStage != null) {
+                            DropdownMenuItem(
+                                text = { Text("Locked by ${partnerStage.completedByName ?: "Partner"}", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                enabled = false,
+                                onClick = { menuOpen = false }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Remove batch", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                                onClick = { menuOpen = false; onDelete() }
+                            )
+                        }
                     }
                 }
             }
@@ -639,8 +698,11 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
                 modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
             )
             batch.subTasks.forEachIndexed { idx, stage ->
+                val stageLocked = stage.isCompleted &&
+                    !stage.completedByUserId.isNullOrBlank() &&
+                    stage.completedByUserId != currentUserId
                 Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onToggleStage(stage.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = !stageLocked) { onToggleStage(stage.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
@@ -657,6 +719,10 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
                     }
                     Spacer(Modifier.width(12.dp))
                     Text(stage.title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
+                    if (stageLocked) {
+                        Icon(Icons.Rounded.Lock, contentDescription = "Locked", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
                     if (stage.isCompleted && stage.completedAtTimestamp != null) {
                         Text(
                             "${stage.completedByName ?: "You"} · ${timeFmt.format(Date(stage.completedAtTimestamp))}",

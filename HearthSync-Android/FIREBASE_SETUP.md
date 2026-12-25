@@ -1,4 +1,4 @@
-# HearthSync v1.3.0 — Firebase Spark & In-App Self-Update Guide
+# HearthSync v1.3.1 — Firebase Spark & In-App Self-Update Guide
 
 ## 1. Firestore Security Rules (Free Spark Plan)
 In **Databases & Storage → Firestore Database → Rules**, publish:
@@ -40,12 +40,12 @@ service cloud.firestore {
 
 ## 3. How Play Store-Style In-App Updates Work (100% Free)
 1. Always sign your APKs with the **same keystore** (via **Build → Generate Signed Bundle / APK**) so Android updates in place without wiping data.
-2. Bump `versionCode` (e.g. `3 -> 4`) and `versionName` (e.g. `"1.3.0"`) in `app/build.gradle.kts`.
-3. Upload the new `.apk` file to a free **GitHub Release** to get a direct HTTPS URL, e.g.:
-   `https://github.com/YOUR_NAME/hearthsync/releases/download/v1.3.0/app-release.apk`
+2. Bump `versionCode` (e.g. `4 -> 5`) and `versionName` (e.g. `"1.3.1"`) in `app/build.gradle.kts`.
+3. Upload the new `.apk` file to a free **public GitHub Release** to get a direct HTTPS URL, e.g.:
+   `https://github.com/YOUR_NAME/hearthsync/releases/download/v1.3.1/app-release.apk`
 4. In Firestore, open collection `appUpdates` → document `latest`, and update:
-   - `versionCode`: `4` (number)
-   - `versionName`: `"1.3.0"` (string)
+   - `versionCode`: `5` (number)
+   - `versionName`: `"1.3.1"` (string)
    - `downloadUrl`: your direct HTTPS `.apk` link (string)
    - `releaseNotes`: short summary of changes (string)
-5. On either phone: **Household → App Updates → Check for Updates → Update Now**. Android downloads the APK in the background and opens the system **Update** prompt (one tap for Android security).
+5. On either phone: **Household → App Updates → Check for Updates → Update Now**. Android downloads the APK with live progress % and opens the system **Update** prompt.

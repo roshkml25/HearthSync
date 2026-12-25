@@ -444,14 +444,14 @@ class MainViewModel @Inject constructor(
             } else {
                 repository.updateChore(d.editingChoreId, d.title, d.category, d.description, d.type, subs)
             }
-            result.onSuccess {
+            result.onSuccess { saved ->
                 toastFlow.value = if (d.editingChoreId == null) {
                     if (d.type == RecurrenceType.PIPELINE) "Started new laundry batch." else "Added \\"\${d.title.trim()}\\""
                 } else {
                     "Updated \\"\${d.title.trim()}\\""
                 }
                 choreDraftFlow.value = ChoreDraft()
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
+                if (uiState.value.isPaired) pushOrQueue(saved.id)
                 onSuccess()
             }.onFailure {
                 toastFlow.value = it.message ?: "Enter a chore name."
@@ -465,8 +465,8 @@ class MainViewModel @Inject constructor(
         lastTapMs[choreId] = now
         viewModelScope.launch {
             repository.toggleChoreLocal(choreId, now).onSuccess {
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }.onFailure { toastFlow.value = "Could not update chore." }
+                if (uiState.value.isPaired) pushOrQueue(choreId)
+            }.onFailure { toastFlow.value = it.message ?: "Could not update chore." }
         }
     }
 
@@ -477,8 +477,8 @@ class MainViewModel @Inject constructor(
         lastTapMs[key] = now
         viewModelScope.launch {
             repository.toggleSubTaskLocal(choreId, subTaskId, now).onSuccess {
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }
+                if (uiState.value.isPaired) pushOrQueue(choreId)
+            }.onFailure { toastFlow.value = it.message ?: "Could not update subtask." }
         }
     }
 
@@ -486,8 +486,16 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch {
             repository.deleteChore(choreId).onSuccess {
                 toastFlow.value = "Chore removed."
-                if (uiState.value.isPaired) SyncChoresWorker.enqueue(context)
-            }
+                if (uiState.value.isPaired) pushOrQueue(choreId)
+            }.onFailure { toastFlow.value = it.message ?: "Could not remove chore." }
+        }
+    }
+
+    /** Push straight to Firestore right away (~200ms); fall back to WorkManager only if offline/failed. */
+    private fun pushOrQueue(choreId: String) {
+        viewModelScope.launch {
+            repository.pushChoreImmediately(choreId)
+                .onFailure { SyncChoresWorker.enqueue(context) }
         }
     }
 
@@ -1019,6 +1027,7 @@ private fun TodayTab(
             items(state.todayPriority, key = { it.id }) { chore ->
                 RichChoreCard(
                     chore = chore,
+                    currentUserId = state.prefs.userId,
                     onToggle = {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         onToggleChore(chore.id)
@@ -1051,6 +1060,7 @@ private fun TodayTab(
         items(state.laundryPipelines, key = { it.id }) { batch ->
             LaundryCard(
                 batch = batch,
+                currentUserId = state.prefs.userId,
                 onToggleStage = { subId ->
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleSubTask(batch.id, subId)
@@ -1072,6 +1082,7 @@ private fun TodayTab(
         items(state.weekendChores, key = { it.id }) { chore ->
             RichChoreCard(
                 chore = chore,
+                currentUserId = state.prefs.userId,
                 onToggle = {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleChore(chore.id)
@@ -1091,6 +1102,7 @@ private fun TodayTab(
 @Composable
 private fun RichChoreCard(
     chore: ChoreEntity,
+    currentUserId: String,
     onToggle: () -> Unit,
     onToggleSub: (String) -> Unit,
     onEdit: () -> Unit,
@@ -1099,6 +1111,14 @@ private fun RichChoreCard(
     var expanded by remember(chore.id) { mutableStateOf(chore.id == "dusting" || chore.id == "eod_sink_check") }
     var menuOpen by remember { mutableStateOf(false) }
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+    val isLockedByPartner = chore.isCompleted &&
+        !chore.completedByUserId.isNullOrBlank() &&
+        chore.completedByUserId != currentUserId
+    val partnerSub = chore.subTasks.firstOrNull {
+        it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != currentUserId
+    }
+    val deleteLocked = isLockedByPartner || partnerSub != null
+    val lockOwnerName = (if (isLockedByPartner) chore.completedByName else partnerSub?.completedByName) ?: "Partner"
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -1111,7 +1131,15 @@ private fun RichChoreCard(
                 modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.Top
             ) {
-                Checkbox(checked = chore.isCompleted, onCheckedChange = { onToggle() })
+                Checkbox(
+                    checked = chore.isCompleted,
+                    onCheckedChange = { onToggle() },
+                    enabled = !isLockedByPartner,
+                    colors = CheckboxDefaults.colors(
+                        disabledCheckedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                        disabledCheckmarkColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                )
                 Column(Modifier.weight(1f).padding(top = 10.dp)) {
                     Text(
                         text = chore.title,
@@ -1137,12 +1165,17 @@ private fun RichChoreCard(
                     }
                     if (chore.isCompleted && chore.completedAtTimestamp != null) {
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Done by \${chore.completedByName ?: "You"} · \${timeFmt.format(Date(chore.completedAtTimestamp))}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (isLockedByPartner) {
+                                Icon(Icons.Rounded.Lock, contentDescription = "Locked by partner", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(13.dp))
+                            }
+                            Text(
+                                "Done by \${chore.completedByName ?: "You"} · \${timeFmt.format(Date(chore.completedAtTimestamp))}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
                 if (chore.subTasks.isNotEmpty()) {
@@ -1160,11 +1193,20 @@ private fun RichChoreCard(
                             leadingIcon = { Icon(Icons.Rounded.Edit, null) },
                             onClick = { menuOpen = false; onEdit() }
                         )
-                        DropdownMenuItem(
-                            text = { Text("Remove chore", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
-                            onClick = { menuOpen = false; onDelete() }
-                        )
+                        if (deleteLocked) {
+                            DropdownMenuItem(
+                                text = { Text("Locked by $lockOwnerName", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                enabled = false,
+                                onClick = { menuOpen = false }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Remove chore", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                                onClick = { menuOpen = false; onDelete() }
+                            )
+                        }
                     }
                 }
             }
@@ -1173,8 +1215,11 @@ private fun RichChoreCard(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                     chore.subTasks.forEach { sub ->
+                        val subLocked = sub.isCompleted &&
+                            !sub.completedByUserId.isNullOrBlank() &&
+                            sub.completedByUserId != currentUserId
                         Row(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onToggleSub(sub.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = !subLocked) { onToggleSub(sub.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -1190,6 +1235,10 @@ private fun RichChoreCard(
                                 modifier = Modifier.weight(1f),
                                 textDecoration = if (sub.isCompleted) TextDecoration.LineThrough else TextDecoration.None
                             )
+                            if (subLocked) {
+                                Icon(Icons.Rounded.Lock, contentDescription = "Locked", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                            }
                             if (sub.isCompleted && sub.completedAtTimestamp != null) {
                                 Text(timeFmt.format(Date(sub.completedAtTimestamp)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -1202,11 +1251,20 @@ private fun RichChoreCard(
 }
 
 @Composable
-private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+private fun LaundryCard(
+    batch: ChoreEntity,
+    currentUserId: String,
+    onToggleStage: (String) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
     val done = batch.subTasks.count { it.isCompleted }
     val total = batch.subTasks.size.coerceAtLeast(1)
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
     var menuOpen by remember { mutableStateOf(false) }
+    val partnerStage = batch.subTasks.firstOrNull {
+        it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != currentUserId
+    }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -1230,11 +1288,20 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
                             leadingIcon = { Icon(Icons.Rounded.Edit, null) },
                             onClick = { menuOpen = false; onEdit() }
                         )
-                        DropdownMenuItem(
-                            text = { Text("Remove batch", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
-                            onClick = { menuOpen = false; onDelete() }
-                        )
+                        if (partnerStage != null) {
+                            DropdownMenuItem(
+                                text = { Text("Locked by \${partnerStage.completedByName ?: "Partner"}", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
+                                enabled = false,
+                                onClick = { menuOpen = false }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Remove batch", color = MaterialTheme.colorScheme.error) },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                                onClick = { menuOpen = false; onDelete() }
+                            )
+                        }
                     }
                 }
             }
@@ -1243,8 +1310,11 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
                 modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
             )
             batch.subTasks.forEachIndexed { idx, stage ->
+                val stageLocked = stage.isCompleted &&
+                    !stage.completedByUserId.isNullOrBlank() &&
+                    stage.completedByUserId != currentUserId
                 Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { onToggleStage(stage.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = !stageLocked) { onToggleStage(stage.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
@@ -1261,6 +1331,10 @@ private fun LaundryCard(batch: ChoreEntity, onToggleStage: (String) -> Unit, onE
                     }
                     Spacer(Modifier.width(12.dp))
                     Text(stage.title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
+                    if (stageLocked) {
+                        Icon(Icons.Rounded.Lock, contentDescription = "Locked", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
                     if (stage.isCompleted && stage.completedAtTimestamp != null) {
                         Text(
                             "\${stage.completedByName ?: "You"} · \${timeFmt.format(Date(stage.completedAtTimestamp))}",
@@ -1830,8 +1904,8 @@ class ChoreScheduleEngineTest {
     path: 'FIREBASE_SETUP.md',
     group: 'Setup Guide',
     language: 'markdown',
-    summary: 'Updated Firestore rules (incl. Clear Logs delete), Console inspection guide, and v1.3.0 in-app APK updater steps.',
-    content: `# HearthSync v1.3.0 — Firebase Spark & In-App Self-Update Guide
+    summary: 'Updated Firestore rules (incl. Clear Logs delete), Console inspection guide, and v1.3.1 in-app APK updater steps.',
+    content: `# HearthSync v1.3.1 — Firebase Spark & In-App Self-Update Guide
 
 ## 1. Firestore Security Rules (Free Spark Plan)
 In **Databases & Storage → Firestore Database → Rules**, publish:
@@ -1873,15 +1947,15 @@ service cloud.firestore {
 
 ## 3. How Play Store-Style In-App Updates Work (100% Free)
 1. Always sign your APKs with the **same keystore** (via **Build → Generate Signed Bundle / APK**) so Android updates in place without wiping data.
-2. Bump \`versionCode\` (e.g. \`3 -> 4\`) and \`versionName\` (e.g. \`"1.3.0"\`) in \`app/build.gradle.kts\`.
-3. Upload the new \`.apk\` file to a free **GitHub Release** to get a direct HTTPS URL, e.g.:
-   \`https://github.com/YOUR_NAME/hearthsync/releases/download/v1.3.0/app-release.apk\`
+2. Bump \`versionCode\` (e.g. \`4 -> 5\`) and \`versionName\` (e.g. \`"1.3.1"\`) in \`app/build.gradle.kts\`.
+3. Upload the new \`.apk\` file to a free **public GitHub Release** to get a direct HTTPS URL, e.g.:
+   \`https://github.com/YOUR_NAME/hearthsync/releases/download/v1.3.1/app-release.apk\`
 4. In Firestore, open collection \`appUpdates\` → document \`latest\`, and update:
-   - \`versionCode\`: \`4\` (number)
-   - \`versionName\`: \`"1.3.0"\` (string)
+   - \`versionCode\`: \`5\` (number)
+   - \`versionName\`: \`"1.3.1"\` (string)
    - \`downloadUrl\`: your direct HTTPS \`.apk\` link (string)
    - \`releaseNotes\`: short summary of changes (string)
-5. On either phone: **Household → App Updates → Check for Updates → Update Now**. Android downloads the APK in the background and opens the system **Update** prompt (one tap for Android security).
+5. On either phone: **Household → App Updates → Check for Updates → Update Now**. Android downloads the APK with live progress % and opens the system **Update** prompt.
 `,
   },
 ];
