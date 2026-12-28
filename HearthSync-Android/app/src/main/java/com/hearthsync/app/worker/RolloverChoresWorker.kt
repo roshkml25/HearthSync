@@ -20,7 +20,7 @@ class RolloverChoresWorker @AssistedInject constructor(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result =
-        repository.runRollover().fold(
+        repository.syncPendingAndPull().fold(
             onSuccess = { Result.success() },
             onFailure = { Result.retry() }
         )

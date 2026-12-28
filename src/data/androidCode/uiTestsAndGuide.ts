@@ -5,7 +5,7 @@ export const UI_TESTS_AND_GUIDE_FILES: AndroidSourceFile[] = [
     path: 'app/src/main/java/com/hearthsync/app/HearthSyncApp.kt',
     group: 'Compose UI',
     language: 'kotlin',
-    summary: 'Hilt Application integrating WorkManager HiltWorkerFactory and periodic rollover scheduling.',
+    summary: 'Hilt Application integrating WorkManager HiltWorkerFactory and periodic background sync scheduling.',
     content: `package com.hearthsync.app
 
 import android.app.Application
@@ -33,7 +33,7 @@ class HearthSyncApp : Application(), Configuration.Provider {
     path: 'app/src/main/java/com/hearthsync/app/MainActivity.kt',
     group: 'Compose UI',
     language: 'kotlin',
-    summary: 'Edge-to-edge Compose host seeding starter chores once, running rollover, and honoring Light/Dark/System.',
+    summary: 'Edge-to-edge Compose host seeding starter chores once, backfilling v3->v4 completions, and triggering background sync.',
     content: `package com.hearthsync.app
 
 import android.os.Bundle
@@ -70,7 +70,6 @@ class MainActivity : ComponentActivity() {
             if (event == Lifecycle.Event.ON_RESUME) {
                 lifecycleScope.launch {
                     repository.ensureSeededOnce()
-                    repository.runRollover()
                     SyncChoresWorker.enqueue(applicationContext)
                 }
             }
@@ -181,12 +180,13 @@ fun HearthSyncTheme(
     path: 'app/src/main/java/com/hearthsync/app/ui/MainViewModel.kt',
     group: 'Compose UI',
     language: 'kotlin',
-    summary: 'StateFlow ViewModel with real-time household sync, silent tab refresh, saved drafts, name prompt state, edit/delete CRUD, and clear logs.',
+    summary: 'Date-aware ViewModel projecting per-date/cycle chores, handling DatePicker navigation, real-time sync, live APK download progress, and saved drafts.',
     content: `package com.hearthsync.app.ui
 
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.hearthsync.app.data.local.entity.ChoreCompletionEntity
 import com.hearthsync.app.data.local.entity.ChoreEntity
 import com.hearthsync.app.data.local.entity.ChoreLogEntity
 import com.hearthsync.app.data.local.entity.HouseholdMember
@@ -196,7 +196,10 @@ import com.hearthsync.app.data.remote.AppReleaseInfo
 import com.hearthsync.app.data.remote.AppUpdateManager
 import com.hearthsync.app.data.remote.NetworkMonitor
 import com.hearthsync.app.data.remote.UpdateCheckResult
+import com.hearthsync.app.data.remote.UpdateProgressEvent
 import com.hearthsync.app.data.repository.ChoreRepositoryImpl
+import com.hearthsync.app.domain.engine.ChoreScheduleEngine
+import com.hearthsync.app.domain.engine.ResolvedChoreItem
 import com.hearthsync.app.worker.SyncChoresWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -211,6 +214,8 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
+import java.time.LocalDate
 import javax.inject.Inject
 
 sealed interface UpdateUiState {
@@ -218,8 +223,20 @@ sealed interface UpdateUiState {
     data object Checking : UpdateUiState
     data object UpToDate : UpdateUiState
     data class Available(val release: AppReleaseInfo) : UpdateUiState
-    data class Downloading(val message: String) : UpdateUiState
-    data class Error(val message: String) : UpdateUiState
+    data class Downloading(
+        val progress: Float,
+        val message: String,
+        val release: AppReleaseInfo
+    ) : UpdateUiState
+    data class ReadyToInstall(
+        val apkFile: File,
+        val versionName: String,
+        val needsPermission: Boolean
+    ) : UpdateUiState
+    data class Error(
+        val message: String,
+        val release: AppReleaseInfo? = null
+    ) : UpdateUiState
 }
 
 /** Preserves every character typed in the Add / Edit Chore window even if the user navigates back and returns. */
@@ -230,20 +247,26 @@ data class ChoreDraft(
     val description: String = "",
     val subTasksRaw: String = "",
     val type: RecurrenceType = RecurrenceType.DAILY,
+    val scheduledDaysCsv: String = ChoreScheduleEngine.SCHEDULE_SUN_TUE_THU_SAT,
     val hasUserEdits: Boolean = false
 )
 
 private data class CoreDataBundle(
     val chores: List<ChoreEntity>,
+    val completions: List<ChoreCompletionEntity>,
     val logs: List<ChoreLogEntity>,
     val prefs: UserPrefs,
-    val members: List<HouseholdMember>,
-    val isOnline: Boolean
+    val members: List<HouseholdMember>
+)
+
+private data class EnvironmentBundle(
+    val isOnline: Boolean,
+    val selectedDate: LocalDate,
+    val pending: Int,
+    val isSyncing: Boolean
 )
 
 private data class UiControlBundle(
-    val pending: Int,
-    val isSyncing: Boolean,
     val toast: String?,
     val update: UpdateUiState,
     val historyMode: String
@@ -257,17 +280,18 @@ private data class DraftBundle(
 )
 
 data class HearthSyncUiState(
-    val todayPriority: List<ChoreEntity> = emptyList(),
-    val laundryPipelines: List<ChoreEntity> = emptyList(),
-    val weekendChores: List<ChoreEntity> = emptyList(),
+    val selectedDate: LocalDate = LocalDate.now(),
+    val isToday: Boolean = true,
+    val isFutureDate: Boolean = false,
+    val dailyItems: List<ResolvedChoreItem> = emptyList(),
+    val alternateItems: List<ResolvedChoreItem> = emptyList(),
+    val weekendItems: List<ResolvedChoreItem> = emptyList(),
+    val laundryItems: List<ResolvedChoreItem> = emptyList(),
+    val unscheduledItems: List<ResolvedChoreItem> = emptyList(),
     val logs: List<ChoreLogEntity> = emptyList(),
     val members: List<HouseholdMember> = emptyList(),
     val prefs: UserPrefs = UserPrefs(),
     val prefsLoaded: Boolean = false,
-    val dailyDone: Int = 0,
-    val dailyTotal: Int = 0,
-    val weekendDone: Int = 0,
-    val weekendTotal: Int = 0,
     val allEodDone: Boolean = false,
     val isOnline: Boolean = true,
     val isPaired: Boolean = false,
@@ -287,10 +311,12 @@ class MainViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: ChoreRepositoryImpl,
     private val networkMonitor: NetworkMonitor,
-    private val updateManager: AppUpdateManager
+    private val updateManager: AppUpdateManager,
+    private val scheduleEngine: ChoreScheduleEngine
 ) : ViewModel() {
 
     private val lastTapMs = mutableMapOf<String, Long>()
+    private val selectedDateFlow = MutableStateFlow(LocalDate.now())
     private val isSyncingFlow = MutableStateFlow(false)
     private val toastFlow = MutableStateFlow<String?>(null)
     private val updateFlow = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
@@ -300,6 +326,7 @@ class MainViewModel @Inject constructor(
     private val displayNameDraftFlow = MutableStateFlow("")
     private val prefsLoadedFlow = MutableStateFlow(false)
     private var nameInitialized = false
+    private var lastAttemptedRelease: AppReleaseInfo? = null
 
     private val membersFlow = repository.observePrefs()
         .map { it.householdId }
@@ -316,7 +343,7 @@ class MainViewModel @Inject constructor(
                 }
             }
         }
-        // Live real-time Firestore listeners for BOTH chores & activityLogs whenever paired!
+        // Live real-time Firestore listeners for chores, per-date completions, AND activityLogs!
         repository.observePrefs()
             .map { it.householdId }
             .distinctUntilChanged()
@@ -326,22 +353,29 @@ class MainViewModel @Inject constructor(
 
     private val coreFlow = combine(
         repository.observeChores(),
+        repository.observeCompletions(),
         repository.observeAllLogs(),
         repository.observePrefs(),
-        membersFlow,
-        networkMonitor.isOnline
-    ) { chores, logs, prefs, members, online ->
-        CoreDataBundle(chores, logs, prefs, members, online)
+        membersFlow
+    ) { chores, completions, logs, prefs, members ->
+        CoreDataBundle(chores, completions, logs, prefs, members)
+    }
+
+    private val envFlow = combine(
+        networkMonitor.isOnline,
+        selectedDateFlow,
+        repository.observePendingUploadCount(),
+        isSyncingFlow
+    ) { online, selectedDate, pending, syncing ->
+        EnvironmentBundle(online, selectedDate, pending, syncing)
     }
 
     private val controlsFlow = combine(
-        repository.observePendingUploadCount(),
-        isSyncingFlow,
         toastFlow,
         updateFlow,
         historyModeFlow
-    ) { pending, syncing, toast, update, historyMode ->
-        UiControlBundle(pending, syncing, toast, update, historyMode)
+    ) { toast, update, historyMode ->
+        UiControlBundle(toast, update, historyMode)
     }
 
     private val draftsFlow = combine(
@@ -353,30 +387,47 @@ class MainViewModel @Inject constructor(
         DraftBundle(draft, joinCode, nameDraft, prefsLoaded)
     }
 
-    val uiState: StateFlow<HearthSyncUiState> = combine(coreFlow, controlsFlow, draftsFlow) { core, ctrl, drafts ->
-        val priority = core.chores.filter { it.recurrenceType == RecurrenceType.DAILY || it.recurrenceType == RecurrenceType.ALTERNATE_DAY }
-        val laundry = core.chores.filter { it.recurrenceType == RecurrenceType.PIPELINE }
-        val weekend = core.chores.filter { it.recurrenceType == RecurrenceType.WEEKEND }
-        val dailyOnly = core.chores.filter { it.recurrenceType == RecurrenceType.DAILY }
-        val eodDone = dailyOnly.filter { it.isEodRequired }.let { it.isNotEmpty() && it.all { c -> c.isCompleted } }
+    val uiState: StateFlow<HearthSyncUiState> = combine(
+        coreFlow,
+        envFlow,
+        controlsFlow,
+        draftsFlow
+    ) { core, env, ctrl, drafts ->
+        val today = LocalDate.now()
+        val selectedDate = env.selectedDate
+        val compMap = core.completions.associateBy { it.id }
+
+        val resolved = core.chores.map { chore ->
+            val cycleKey = scheduleEngine.cycleKeyFor(chore, selectedDate)
+            val compId = scheduleEngine.completionIdFor(chore.id, cycleKey)
+            scheduleEngine.resolveChoreForDate(chore, compMap[compId], selectedDate)
+        }
+
+        val dailyItems = resolved.filter { it.recurrenceType == RecurrenceType.DAILY }
+        val alternateItems = resolved.filter { it.recurrenceType == RecurrenceType.ALTERNATE_DAY && it.isScheduledOnDate }
+        val weekendItems = resolved.filter { it.recurrenceType == RecurrenceType.WEEKEND && it.isScheduledOnDate }
+        val laundryItems = resolved.filter { it.recurrenceType == RecurrenceType.PIPELINE }
+        val unscheduledItems = resolved.filter { !it.isScheduledOnDate }
+        val eodDone = dailyItems.filter { it.isEodRequired }.let { it.isNotEmpty() && it.all { c -> c.isCompleted } }
 
         HearthSyncUiState(
-            todayPriority = priority,
-            laundryPipelines = laundry,
-            weekendChores = weekend,
+            selectedDate = selectedDate,
+            isToday = selectedDate == today,
+            isFutureDate = selectedDate.isAfter(today),
+            dailyItems = dailyItems,
+            alternateItems = alternateItems,
+            weekendItems = weekendItems,
+            laundryItems = laundryItems,
+            unscheduledItems = unscheduledItems,
             logs = core.logs,
             members = core.members,
             prefs = core.prefs,
             prefsLoaded = drafts.prefsLoaded,
-            dailyDone = dailyOnly.count { it.isCompleted },
-            dailyTotal = dailyOnly.size,
-            weekendDone = weekend.count { it.isCompleted },
-            weekendTotal = weekend.size,
             allEodDone = eodDone,
-            isOnline = core.isOnline,
+            isOnline = env.isOnline,
             isPaired = core.prefs.householdId.isNotBlank(),
-            pendingUploadCount = ctrl.pending,
-            isSyncing = ctrl.isSyncing,
+            pendingUploadCount = env.pending,
+            isSyncing = env.isSyncing,
             updateState = ctrl.update,
             historyMode = ctrl.historyMode,
             choreDraft = drafts.choreDraft,
@@ -386,7 +437,21 @@ class MainViewModel @Inject constructor(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HearthSyncUiState())
 
+    fun formatScheduleLabel(csv: String): String = scheduleEngine.formatScheduleLabel(csv)
+    fun formatShortDate(date: LocalDate): String = scheduleEngine.formatShortDate(date)
+    fun completionDatePrefix(item: ResolvedChoreItem, viewingDate: LocalDate): String =
+        scheduleEngine.buildCompletionBadgeDatePrefix(item, viewingDate)
+
     fun clearToast() { toastFlow.value = null }
+
+    fun onPrevDate() { selectedDateFlow.value = selectedDateFlow.value.minusDays(1) }
+    fun onNextDate() { selectedDateFlow.value = selectedDateFlow.value.plusDays(1) }
+    fun onSelectDate(date: LocalDate) { selectedDateFlow.value = date }
+    fun onJumpToToday() { selectedDateFlow.value = LocalDate.now() }
+    fun onJumpToDateKey(dateKey: String) {
+        val parsed = runCatching { LocalDate.parse(dateKey) }.getOrNull() ?: return
+        selectedDateFlow.value = parsed
+    }
 
     fun setHistoryMode(mode: String) { historyModeFlow.value = mode }
     fun setJoinCodeDraft(code: String) { joinCodeDraftFlow.value = code.uppercase().take(6) }
@@ -394,14 +459,12 @@ class MainViewModel @Inject constructor(
 
     fun openAddDraft(defaultType: RecurrenceType) {
         val current = choreDraftFlow.value
-        // Keep unsaved new-chore draft intact if user pressed Back earlier!
-        if (current.editingChoreId == null && current.hasUserEdits) {
-            return
-        }
+        if (current.editingChoreId == null && current.hasUserEdits) return
         choreDraftFlow.value = ChoreDraft(type = defaultType)
     }
 
-    fun openEditDraft(chore: ChoreEntity) {
+    fun openEditDraft(item: ResolvedChoreItem) {
+        val chore = item.chore
         choreDraftFlow.value = ChoreDraft(
             editingChoreId = chore.id,
             title = if (chore.recurrenceType == RecurrenceType.PIPELINE) (chore.batchLabel ?: chore.title) else chore.title,
@@ -409,6 +472,7 @@ class MainViewModel @Inject constructor(
             description = chore.description,
             subTasksRaw = chore.subTasks.joinToString("\\n") { it.title },
             type = chore.recurrenceType,
+            scheduledDaysCsv = chore.scheduledDaysCsv.ifBlank { ChoreScheduleEngine.SCHEDULE_SUN_TUE_THU_SAT },
             hasUserEdits = false
         )
     }
@@ -418,7 +482,8 @@ class MainViewModel @Inject constructor(
         category: String? = null,
         description: String? = null,
         subTasksRaw: String? = null,
-        type: RecurrenceType? = null
+        type: RecurrenceType? = null,
+        scheduledDaysCsv: String? = null
     ) {
         val cur = choreDraftFlow.value
         choreDraftFlow.value = cur.copy(
@@ -427,6 +492,7 @@ class MainViewModel @Inject constructor(
             description = description ?: cur.description,
             subTasksRaw = subTasksRaw ?: cur.subTasksRaw,
             type = type ?: cur.type,
+            scheduledDaysCsv = scheduledDaysCsv ?: cur.scheduledDaysCsv,
             hasUserEdits = true
         )
     }
@@ -440,9 +506,24 @@ class MainViewModel @Inject constructor(
         val subs = d.subTasksRaw.lines().map { it.trim() }.filter { it.isNotEmpty() }
         viewModelScope.launch {
             val result = if (d.editingChoreId == null) {
-                repository.addCustomChore(d.title, d.category, d.description, d.type, subs)
+                repository.addCustomChore(
+                    title = d.title,
+                    category = d.category,
+                    description = d.description,
+                    recurrenceType = d.type,
+                    subTaskTitles = subs,
+                    scheduledDaysCsv = d.scheduledDaysCsv
+                )
             } else {
-                repository.updateChore(d.editingChoreId, d.title, d.category, d.description, d.type, subs)
+                repository.updateChore(
+                    choreId = d.editingChoreId,
+                    title = d.title,
+                    category = d.category,
+                    description = d.description,
+                    recurrenceType = d.type,
+                    subTaskTitles = subs,
+                    scheduledDaysCsv = d.scheduledDaysCsv
+                )
             }
             result.onSuccess { saved ->
                 toastFlow.value = if (d.editingChoreId == null) {
@@ -451,7 +532,7 @@ class MainViewModel @Inject constructor(
                     "Updated \\"\${d.title.trim()}\\""
                 }
                 choreDraftFlow.value = ChoreDraft()
-                if (uiState.value.isPaired) pushOrQueue(saved.id)
+                if (uiState.value.isPaired) pushOrQueue(choreId = saved.id)
                 onSuccess()
             }.onFailure {
                 toastFlow.value = it.message ?: "Enter a chore name."
@@ -463,9 +544,10 @@ class MainViewModel @Inject constructor(
         val now = System.currentTimeMillis()
         if (now - (lastTapMs[choreId] ?: 0L) < 200L) return
         lastTapMs[choreId] = now
+        val targetDate = selectedDateFlow.value
         viewModelScope.launch {
-            repository.toggleChoreLocal(choreId, now).onSuccess {
-                if (uiState.value.isPaired) pushOrQueue(choreId)
+            repository.toggleChoreForDate(choreId, targetDate, now).onSuccess { compId ->
+                if (uiState.value.isPaired) pushOrQueue(completionId = compId)
             }.onFailure { toastFlow.value = it.message ?: "Could not update chore." }
         }
     }
@@ -475,26 +557,28 @@ class MainViewModel @Inject constructor(
         val now = System.currentTimeMillis()
         if (now - (lastTapMs[key] ?: 0L) < 180L) return
         lastTapMs[key] = now
+        val targetDate = selectedDateFlow.value
         viewModelScope.launch {
-            repository.toggleSubTaskLocal(choreId, subTaskId, now).onSuccess {
-                if (uiState.value.isPaired) pushOrQueue(choreId)
+            repository.toggleSubTaskForDate(choreId, subTaskId, targetDate, now).onSuccess { compId ->
+                if (uiState.value.isPaired) pushOrQueue(completionId = compId)
             }.onFailure { toastFlow.value = it.message ?: "Could not update subtask." }
         }
     }
 
     fun onDeleteChore(choreId: String) {
+        val targetDate = selectedDateFlow.value
         viewModelScope.launch {
-            repository.deleteChore(choreId).onSuccess {
+            repository.deleteChore(choreId, targetDate).onSuccess {
                 toastFlow.value = "Chore removed."
-                if (uiState.value.isPaired) pushOrQueue(choreId)
+                if (uiState.value.isPaired) pushOrQueue(choreId = choreId)
             }.onFailure { toastFlow.value = it.message ?: "Could not remove chore." }
         }
     }
 
     /** Push straight to Firestore right away (~200ms); fall back to WorkManager only if offline/failed. */
-    private fun pushOrQueue(choreId: String) {
+    private fun pushOrQueue(choreId: String? = null, completionId: String? = null) {
         viewModelScope.launch {
-            repository.pushChoreImmediately(choreId)
+            repository.pushImmediately(choreId = choreId, completionId = completionId)
                 .onFailure { SyncChoresWorker.enqueue(context) }
         }
     }
@@ -590,16 +674,54 @@ class MainViewModel @Inject constructor(
             updateFlow.value = UpdateUiState.Checking
             updateFlow.value = when (val result = updateManager.checkForUpdate()) {
                 is UpdateCheckResult.UpToDate -> UpdateUiState.UpToDate
-                is UpdateCheckResult.UpdateAvailable -> UpdateUiState.Available(result.release)
-                is UpdateCheckResult.Error -> UpdateUiState.Error(result.message)
+                is UpdateCheckResult.UpdateAvailable -> {
+                    lastAttemptedRelease = result.release
+                    UpdateUiState.Available(result.release)
+                }
+                is UpdateCheckResult.Error -> UpdateUiState.Error(result.message, null)
             }
         }
     }
 
     fun onDownloadUpdate(release: AppReleaseInfo) {
-        updateFlow.value = UpdateUiState.Downloading("Starting download...")
-        updateManager.downloadAndInstall(release) { status ->
-            updateFlow.value = UpdateUiState.Downloading(status)
+        lastAttemptedRelease = release
+        updateFlow.value = UpdateUiState.Downloading(0f, "Connecting to server...", release)
+        updateManager.downloadAndInstall(release) { event ->
+            handleUpdateEvent(event, release)
+        }
+    }
+
+    fun onCancelDownload() {
+        updateManager.cancelDownload()
+        val rel = lastAttemptedRelease
+        updateFlow.value = if (rel != null) UpdateUiState.Available(rel) else UpdateUiState.Idle
+    }
+
+    fun onInstallDownloaded(apkFile: File, versionName: String) {
+        updateManager.launchInstaller(apkFile, versionName) { event ->
+            handleUpdateEvent(event, lastAttemptedRelease)
+        }
+    }
+
+    fun onRefreshInstallPermission() {
+        val current = updateFlow.value
+        if (current is UpdateUiState.ReadyToInstall && current.needsPermission && updateManager.canRequestPackageInstalls()) {
+            updateFlow.value = current.copy(needsPermission = false)
+        }
+    }
+
+    private fun handleUpdateEvent(event: UpdateProgressEvent, release: AppReleaseInfo?) {
+        updateFlow.value = when (event) {
+            is UpdateProgressEvent.Downloading -> {
+                val rel = release ?: lastAttemptedRelease ?: return
+                UpdateUiState.Downloading(event.progress, event.message, rel)
+            }
+            is UpdateProgressEvent.ReadyToInstall ->
+                UpdateUiState.ReadyToInstall(event.apkFile, event.versionName, event.needsPermission)
+            is UpdateProgressEvent.Failed ->
+                UpdateUiState.Error(event.message, release)
+            is UpdateProgressEvent.Cancelled ->
+                if (release != null) UpdateUiState.Available(release) else UpdateUiState.Idle
         }
     }
 }
@@ -609,7 +731,7 @@ class MainViewModel @Inject constructor(
     path: 'app/src/main/java/com/hearthsync/app/ui/MainShellScreen.kt',
     group: 'Compose UI',
     language: 'kotlin',
-    summary: 'Full app shell with pull-to-refresh, silent refresh on navigation, greeting + name prompt, Back stack, saved drafts, Connected Devices, and Clear Logs.',
+    summary: 'Date-navigable checklist with top-middle arrows + Material 3 DatePickerDialog, no completion %, shared Sat+Sun weekend state, partner locks, day-wise History jump, and smooth APK updater.',
     content: `package com.hearthsync.app.ui
 
 import androidx.activity.compose.BackHandler
@@ -645,30 +767,50 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hearthsync.app.BuildConfig
-import com.hearthsync.app.data.local.entity.ChoreEntity
 import com.hearthsync.app.data.local.entity.ChoreLogEntity
 import com.hearthsync.app.data.local.entity.HouseholdMember
 import com.hearthsync.app.data.local.entity.RecurrenceType
 import com.hearthsync.app.data.local.entity.SyncStatus
+import com.hearthsync.app.domain.engine.ChoreScheduleEngine
+import com.hearthsync.app.domain.engine.ResolvedChoreItem
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.*
 
 private enum class AppTab(val label: String) { TODAY("Today"), HISTORY("History"), HOUSEHOLD("Household") }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-    // Real back stack so both TopAppBar Back arrow and phone hardware Back button return to the previous window
+    // Refresh "Install unknown apps" permission flag when returning from Android Settings
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onRefreshInstallPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val tabStack = remember { mutableStateListOf(AppTab.TODAY) }
     val activeTab = tabStack.last()
     var showChoreEditor by remember { mutableStateOf(false) }
-    var pendingDeleteChore by remember { mutableStateOf<ChoreEntity?>(null) }
+    var showDatePicker by remember { mutableStateOf(false) }
+    var pendingDeleteItem by remember { mutableStateOf<ResolvedChoreItem?>(null) }
     var showClearLogsDialog by remember { mutableStateOf(false) }
 
-    // Scroll positions preserved per tab across navigation!
     val todayScroll = rememberLazyListState()
     val historyScroll = rememberLazyListState()
     val householdScroll = rememberLazyListState()
@@ -685,7 +827,7 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
 
     fun navigateBack() {
         when {
-            showChoreEditor -> showChoreEditor = false // Draft stays saved in ViewModel!
+            showChoreEditor -> showChoreEditor = false
             tabStack.size > 1 -> {
                 tabStack.removeAt(tabStack.lastIndex)
                 val dest = tabStack.last()
@@ -711,7 +853,7 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
         AddEditChoreWindow(
             draft = state.choreDraft,
             onBack = { showChoreEditor = false },
-            onUpdateDraft = { t, c, d, s, type -> viewModel.updateChoreDraft(t, c, d, s, type) },
+            onUpdateDraft = { t, c, d, s, type, days -> viewModel.updateChoreDraft(t, c, d, s, type, days) },
             onClearDraft = viewModel::clearChoreDraft,
             onSave = { viewModel.saveChoreDraft { showChoreEditor = false } }
         )
@@ -768,13 +910,20 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
                 padding = padding,
                 canGoBack = tabStack.size > 1,
                 onBack = ::navigateBack,
+                onPrevDate = viewModel::onPrevDate,
+                onNextDate = viewModel::onNextDate,
+                onOpenDatePicker = { showDatePicker = true },
+                onJumpToToday = viewModel::onJumpToToday,
+                formatScheduleLabel = viewModel::formatScheduleLabel,
+                formatShortDate = viewModel::formatShortDate,
+                completionDatePrefix = viewModel::completionDatePrefix,
                 onToggleChore = viewModel::onToggleChore,
                 onToggleSubTask = viewModel::onToggleSubTask,
                 onEditChore = {
                     viewModel.openEditDraft(it)
                     showChoreEditor = true
                 },
-                onRequestDelete = { pendingDeleteChore = it },
+                onRequestDelete = { pendingDeleteItem = it },
                 onSyncNow = viewModel::onSyncNow,
                 onOpenNewBatch = {
                     viewModel.openAddDraft(RecurrenceType.PIPELINE)
@@ -791,7 +940,12 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
                 onBack = ::navigateBack,
                 onModeChange = viewModel::setHistoryMode,
                 onRefresh = viewModel::onSyncNow,
-                onRequestClearLogs = { showClearLogsDialog = true }
+                onRequestClearLogs = { showClearLogsDialog = true },
+                onOpenDateInToday = { dateKey ->
+                    viewModel.onJumpToDateKey(dateKey)
+                    tabStack.clear()
+                    tabStack.add(AppTab.TODAY)
+                }
             )
             AppTab.HOUSEHOLD -> HouseholdTab(
                 state = state,
@@ -803,22 +957,52 @@ fun MainShellScreen(viewModel: MainViewModel = hiltViewModel()) {
         }
     }
 
-    pendingDeleteChore?.let { chore ->
+    if (showDatePicker) {
+        // Material 3 DatePicker always operates on UTC midnight timestamps
+        val initialUtcMillis = remember(state.selectedDate) {
+            state.selectedDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+        }
+        val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialUtcMillis)
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val pickedMillis = datePickerState.selectedDateMillis
+                        if (pickedMillis != null) {
+                            val pickedDate = Instant.ofEpochMilli(pickedMillis)
+                                .atZone(ZoneOffset.UTC)
+                                .toLocalDate()
+                            viewModel.onSelectDate(pickedDate)
+                        }
+                        showDatePicker = false
+                    }
+                ) { Text("Select") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
+
+    pendingDeleteItem?.let { item ->
         AlertDialog(
-            onDismissRequest = { pendingDeleteChore = null },
+            onDismissRequest = { pendingDeleteItem = null },
             title = { Text("Remove chore?") },
-            text = { Text("Remove \\"\${chore.batchLabel ?: chore.title}\\" from both phones?") },
+            text = { Text("Remove \\"\${item.batchLabel ?: item.title}\\" from both phones?") },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.onDeleteChore(chore.id)
-                        pendingDeleteChore = null
+                        viewModel.onDeleteChore(item.id)
+                        pendingDeleteItem = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 ) { Text("Remove") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDeleteChore = null }) { Text("Cancel") }
+                TextButton(onClick = { pendingDeleteItem = null }) { Text("Cancel") }
             }
         )
     }
@@ -879,17 +1063,37 @@ private fun TodayTab(
     padding: PaddingValues,
     canGoBack: Boolean,
     onBack: () -> Unit,
+    onPrevDate: () -> Unit,
+    onNextDate: () -> Unit,
+    onOpenDatePicker: () -> Unit,
+    onJumpToToday: () -> Unit,
+    formatScheduleLabel: (String) -> String,
+    formatShortDate: (LocalDate) -> String,
+    completionDatePrefix: (ResolvedChoreItem, LocalDate) -> String,
     onToggleChore: (String) -> Unit,
     onToggleSubTask: (String, String) -> Unit,
-    onEditChore: (ChoreEntity) -> Unit,
-    onRequestDelete: (ChoreEntity) -> Unit,
+    onEditChore: (ResolvedChoreItem) -> Unit,
+    onRequestDelete: (ResolvedChoreItem) -> Unit,
     onSyncNow: () -> Unit,
     onOpenNewBatch: () -> Unit,
     onOpenHousehold: () -> Unit
 ) {
     val haptics = LocalHapticFeedback.current
-    val dailyPct = if (state.dailyTotal == 0) 0f else state.dailyDone.toFloat() / state.dailyTotal
-    val dateLabel = remember { SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date()) }
+    var showUnscheduled by remember { mutableStateOf(false) }
+
+    val selectedHeaderLabel = remember(state.selectedDate) {
+        state.selectedDate.format(DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault()))
+    }
+    val selectedSubLabel = remember(state.selectedDate, state.isToday, state.isFutureDate) {
+        val today = LocalDate.now()
+        when {
+            state.isToday -> "Today"
+            state.selectedDate == today.minusDays(1) -> "Yesterday"
+            state.selectedDate == today.plusDays(1) -> "Tomorrow · Preview"
+            state.isFutureDate -> "Preview"
+            else -> state.selectedDate.format(DateTimeFormatter.ofPattern("EEEE, yyyy", Locale.getDefault()))
+        }
+    }
     val greeting = remember(state.prefs.displayName) {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         val part = when (hour) {
@@ -916,214 +1120,408 @@ private fun TodayTab(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Greeting header (no completion percentage ring!)
             item {
                 Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        if (canGoBack) {
-                            IconButton(onClick = onBack) {
-                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                            }
-                        }
-                        Box(
-                            modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.Home, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Text(greeting, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                            Text("HearthSync · $dateLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Box(contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        progress = { dailyPct },
-                        modifier = Modifier.size(56.dp),
-                        strokeWidth = 6.dp,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                    Text("\${(dailyPct * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-
-        // Sync bar showing exact connected devices & partner names!
-        item {
-            val statusText = when {
-                !state.isPaired -> "Local mode · Tap to pair your partner's phone"
-                !state.isOnline -> "Offline · \${state.pendingUploadCount} saved locally"
-                state.isSyncing -> "Syncing with household..."
-                state.pendingUploadCount > 0 -> "Pending upload (\${state.pendingUploadCount}) · Tap to sync"
-                state.members.size >= 2 -> "Synced · \${state.members.size} phones ($memberNames)"
-                else -> "Synced · Code \${state.prefs.inviteCode} (Tap to view devices)"
-            }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth().clickable {
-                    if (!state.isPaired) onOpenHousehold() else onSyncNow()
-                }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        imageVector = if (!state.isOnline) Icons.Rounded.CloudOff else if (state.isPaired) Icons.Rounded.CloudDone else Icons.Rounded.PhonelinkSetup,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(statusText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                    if (state.isPaired) {
-                        TextButton(onClick = onOpenHousehold, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
-                            Text("Devices", style = MaterialTheme.typography.labelSmall)
+                    if (canGoBack) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                         }
+                    }
+                    Box(
+                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Home, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(greeting, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text("HearthSync household checklist", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
-        }
 
-        item {
-            AnimatedVisibility(visible = state.allEodDone) {
+            // Top-middle date navigator with backward/forward arrows + clickable DatePicker trigger
+            item {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(Icons.Rounded.Verified, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            IconButton(onClick = onPrevDate) {
+                                Icon(Icons.Rounded.ChevronLeft, contentDescription = "Previous day")
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                modifier = Modifier.clickable { onOpenDatePicker() }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.CalendarMonth,
+                                        contentDescription = "Pick date",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text(
+                                            selectedHeaderLabel,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                        Text(
+                                            selectedSubLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(onClick = onNextDate) {
+                                Icon(Icons.Rounded.ChevronRight, contentDescription = "Next day")
+                            }
+                        }
+                        if (!state.isToday) {
+                            TextButton(
+                                onClick = onJumpToToday,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                            ) {
+                                Icon(Icons.Rounded.Today, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Jump to Today", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Future date read-only preview banner
+            if (state.isFutureDate) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Visibility, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Text(
+                                "Preview mode — future dates cannot be checked off yet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Sync status bar
+            item {
+                val statusText = when {
+                    !state.isPaired -> "Local mode · Tap to pair your partner's phone"
+                    !state.isOnline -> "Offline · \${state.pendingUploadCount} saved locally"
+                    state.isSyncing -> "Syncing with household..."
+                    state.pendingUploadCount > 0 -> "Pending upload (\${state.pendingUploadCount}) · Tap to sync"
+                    state.members.size >= 2 -> "Synced · \${state.members.size} phones ($memberNames)"
+                    else -> "Synced · Code \${state.prefs.inviteCode} (Tap to view devices)"
+                }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth().clickable {
+                        if (!state.isPaired) onOpenHousehold() else onSyncNow()
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (!state.isOnline) Icons.Rounded.CloudOff else if (state.isPaired) Icons.Rounded.CloudDone else Icons.Rounded.PhonelinkSetup,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(statusText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        if (state.isPaired) {
+                            TextButton(onClick = onOpenHousehold, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                Text("Devices", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                AnimatedVisibility(visible = state.allEodDone) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(Icons.Rounded.Verified, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                            Text(
+                                "Evening wrap-up complete — sink check verified!",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Daily Checklist
+            item {
+                Text(
+                    if (state.isToday) "Daily Checklist" else "Daily Checklist · $selectedHeaderLabel",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+            if (state.dailyItems.isEmpty()) {
+                item {
+                    Text("No daily chores yet. Tap + Add Chore below.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
+                items(state.dailyItems, key = { it.id }) { item ->
+                    RichChoreCard(
+                        item = item,
+                        currentUserId = state.prefs.userId,
+                        isFutureDate = state.isFutureDate,
+                        scheduleTag = null,
+                        completionDatePrefix = completionDatePrefix(item, state.selectedDate),
+                        onToggle = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleChore(item.id)
+                        },
+                        onToggleSub = { subId ->
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleSubTask(item.id, subId)
+                        },
+                        onEdit = { onEditChore(item) },
+                        onDelete = { onRequestDelete(item) }
+                    )
+                }
+            }
+
+            // Alternate-Day Checklist (only shows chores scheduled on selected date!)
+            if (state.alternateItems.isNotEmpty()) {
+                item {
+                    Text(
+                        "Alternate Day",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+                items(state.alternateItems, key = { it.id }) { item ->
+                    RichChoreCard(
+                        item = item,
+                        currentUserId = state.prefs.userId,
+                        isFutureDate = state.isFutureDate,
+                        scheduleTag = formatScheduleLabel(item.chore.scheduledDaysCsv),
+                        completionDatePrefix = completionDatePrefix(item, state.selectedDate),
+                        onToggle = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleChore(item.id)
+                        },
+                        onToggleSub = { subId ->
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleSubTask(item.id, subId)
+                        },
+                        onEdit = { onEditChore(item) },
+                        onDelete = { onRequestDelete(item) }
+                    )
+                }
+            }
+
+            // Weekend Checklist (only shown on Sat & Sun; shares completion across both days!)
+            if (state.weekendItems.isNotEmpty()) {
+                item {
+                    Column(modifier = Modifier.padding(top = 8.dp)) {
+                        Text("Weekend Checklist", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            "Evening wrap-up complete — sink check verified!",
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold
+                            "Shared across Saturday & Sunday — marking done on Saturday keeps it checked on Sunday.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-            }
-        }
-
-        item {
-            Text("Today's Priority", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
-        }
-
-        if (state.todayPriority.isEmpty()) {
-            item {
-                Text("No daily chores yet. Tap + Add Chore below.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            items(state.todayPriority, key = { it.id }) { chore ->
-                RichChoreCard(
-                    chore = chore,
-                    currentUserId = state.prefs.userId,
-                    onToggle = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onToggleChore(chore.id)
-                    },
-                    onToggleSub = { subId ->
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onToggleSubTask(chore.id, subId)
-                    },
-                    onEdit = { onEditChore(chore) },
-                    onDelete = { onRequestDelete(chore) }
-                )
-            }
-        }
-
-        item {
-            Row(
-                Modifier.fillMaxWidth().padding(top = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Laundry Pipeline", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                TextButton(onClick = onOpenNewBatch) {
-                    Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("New Batch")
+                items(state.weekendItems, key = { it.id }) { item ->
+                    RichChoreCard(
+                        item = item,
+                        currentUserId = state.prefs.userId,
+                        isFutureDate = state.isFutureDate,
+                        scheduleTag = "Sat & Sun",
+                        completionDatePrefix = completionDatePrefix(item, state.selectedDate),
+                        onToggle = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleChore(item.id)
+                        },
+                        onToggleSub = { subId ->
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onToggleSubTask(item.id, subId)
+                        },
+                        onEdit = { onEditChore(item) },
+                        onDelete = { onRequestDelete(item) }
+                    )
                 }
             }
-        }
 
-        items(state.laundryPipelines, key = { it.id }) { batch ->
-            LaundryCard(
-                batch = batch,
-                currentUserId = state.prefs.userId,
-                onToggleStage = { subId ->
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onToggleSubTask(batch.id, subId)
-                },
-                onEdit = { onEditChore(batch) },
-                onDelete = { onRequestDelete(batch) }
-            )
-        }
+            // Laundry Pipeline
+            item {
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Laundry Pipeline", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    TextButton(onClick = onOpenNewBatch) {
+                        Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New Batch")
+                    }
+                }
+            }
+            items(state.laundryItems, key = { it.id }) { batch ->
+                LaundryCard(
+                    batch = batch,
+                    currentUserId = state.prefs.userId,
+                    isFutureDate = state.isFutureDate,
+                    onToggleStage = { subId ->
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onToggleSubTask(batch.id, subId)
+                    },
+                    onEdit = { onEditChore(batch) },
+                    onDelete = { onRequestDelete(batch) }
+                )
+            }
 
-        item {
-            Text(
-                "Weekend Checklist (\${state.weekendDone}/\${state.weekendTotal})",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(top = 8.dp)
-            )
-        }
-
-        items(state.weekendChores, key = { it.id }) { chore ->
-            RichChoreCard(
-                chore = chore,
-                currentUserId = state.prefs.userId,
-                onToggle = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onToggleChore(chore.id)
-                },
-                onToggleSub = { subId ->
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onToggleSubTask(chore.id, subId)
-                },
-                onEdit = { onEditChore(chore) },
-                onDelete = { onRequestDelete(chore) }
-            )
-        }
+            // Collapsible "Not scheduled for <date>" card so users can still inspect or edit off-day chores
+            if (state.unscheduledItems.isNotEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+                    ) {
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showUnscheduled = !showUnscheduled }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "Not scheduled for $selectedHeaderLabel (\${state.unscheduledItems.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    if (showUnscheduled) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = "Toggle off-day chores",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (showUnscheduled) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                state.unscheduledItems.forEach { item ->
+                                    val scheduleInfo = when (item.recurrenceType) {
+                                        RecurrenceType.ALTERNATE_DAY -> formatScheduleLabel(item.chore.scheduledDaysCsv)
+                                        RecurrenceType.WEEKEND -> "Sat & Sun"
+                                        else -> ""
+                                    }
+                                    val nextInfo = item.nextScheduledDate?.let { "Next: \${formatShortDate(it)}" } ?: ""
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onEditChore(item) }
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(item.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                            Text(
+                                                listOf(scheduleInfo, nextInfo).filter { it.isNotBlank() }.joinToString(" · "),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Icon(Icons.Rounded.Edit, contentDescription = "Edit schedule", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
 private fun RichChoreCard(
-    chore: ChoreEntity,
+    item: ResolvedChoreItem,
     currentUserId: String,
+    isFutureDate: Boolean,
+    scheduleTag: String?,
+    completionDatePrefix: String,
     onToggle: () -> Unit,
     onToggleSub: (String) -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
-    var expanded by remember(chore.id) { mutableStateOf(chore.id == "dusting" || chore.id == "eod_sink_check") }
+    var expanded by remember(item.id) { mutableStateOf(item.id == "dusting" || item.id == "eod_sink_check") }
     var menuOpen by remember { mutableStateOf(false) }
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
-    val isLockedByPartner = chore.isCompleted &&
-        !chore.completedByUserId.isNullOrBlank() &&
-        chore.completedByUserId != currentUserId
-    val partnerSub = chore.subTasks.firstOrNull {
+    val isLockedByPartner = item.isCompleted &&
+        !item.completedByUserId.isNullOrBlank() &&
+        item.completedByUserId != currentUserId
+    val partnerSub = item.subTasks.firstOrNull {
         it.isCompleted && !it.completedByUserId.isNullOrBlank() && it.completedByUserId != currentUserId
     }
     val deleteLocked = isLockedByPartner || partnerSub != null
-    val lockOwnerName = (if (isLockedByPartner) chore.completedByName else partnerSub?.completedByName) ?: "Partner"
+    val lockOwnerName = (if (isLockedByPartner) item.completedByName else partnerSub?.completedByName) ?: "Partner"
 
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, if (chore.isCompleted) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
+        border = BorderStroke(1.dp, if (item.isCompleted) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column {
@@ -1132,9 +1530,9 @@ private fun RichChoreCard(
                 verticalAlignment = Alignment.Top
             ) {
                 Checkbox(
-                    checked = chore.isCompleted,
+                    checked = item.isCompleted,
                     onCheckedChange = { onToggle() },
-                    enabled = !isLockedByPartner,
+                    enabled = !isLockedByPartner && !isFutureDate,
                     colors = CheckboxDefaults.colors(
                         disabledCheckedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
                         checkmarkColor = MaterialTheme.colorScheme.onPrimary
@@ -1142,35 +1540,36 @@ private fun RichChoreCard(
                 )
                 Column(Modifier.weight(1f).padding(top = 10.dp)) {
                     Text(
-                        text = chore.title,
+                        text = item.title,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                        textDecoration = if (chore.isCompleted) TextDecoration.LineThrough else TextDecoration.None
+                        textDecoration = if (item.isCompleted) TextDecoration.LineThrough else TextDecoration.None
                     )
                     Text(
                         text = buildString {
-                            append(chore.category)
-                            if (chore.subTasks.isNotEmpty()) {
-                                val done = chore.subTasks.count { it.isCompleted }
-                                append(" · $done/\${chore.subTasks.size} checks")
+                            append(item.category)
+                            if (!scheduleTag.isNullOrBlank()) append(" · $scheduleTag")
+                            if (item.subTasks.isNotEmpty()) {
+                                val done = item.subTasks.count { it.isCompleted }
+                                append(" · $done/\${item.subTasks.size} checks")
                             }
-                            if (chore.syncStatus == SyncStatus.PENDING_UPLOAD) append(" · Syncing")
+                            if (item.syncStatus == SyncStatus.PENDING_UPLOAD) append(" · Syncing")
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (chore.description.isNotBlank() && !chore.isCompleted) {
+                    if (item.description.isNotBlank() && !item.isCompleted) {
                         Spacer(Modifier.height(4.dp))
-                        Text(chore.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(item.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (chore.isCompleted && chore.completedAtTimestamp != null) {
+                    if (item.isCompleted && item.completedAtTimestamp != null) {
                         Spacer(Modifier.height(4.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             if (isLockedByPartner) {
                                 Icon(Icons.Rounded.Lock, contentDescription = "Locked by partner", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(13.dp))
                             }
                             Text(
-                                "Done by \${chore.completedByName ?: "You"} · \${timeFmt.format(Date(chore.completedAtTimestamp))}",
+                                "Done by \${item.completedByName ?: "You"} · \${completionDatePrefix}\${timeFmt.format(Date(item.completedAtTimestamp))}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Medium
@@ -1178,7 +1577,7 @@ private fun RichChoreCard(
                         }
                     }
                 }
-                if (chore.subTasks.isNotEmpty()) {
+                if (item.subTasks.isNotEmpty()) {
                     IconButton(onClick = { expanded = !expanded }) {
                         Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = "Toggle checklist")
                     }
@@ -1211,15 +1610,19 @@ private fun RichChoreCard(
                 }
             }
 
-            if (expanded && chore.subTasks.isNotEmpty()) {
+            if (expanded && item.subTasks.isNotEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    chore.subTasks.forEach { sub ->
+                    item.subTasks.forEach { sub ->
                         val subLocked = sub.isCompleted &&
                             !sub.completedByUserId.isNullOrBlank() &&
                             sub.completedByUserId != currentUserId
                         Row(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = !subLocked) { onToggleSub(sub.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !subLocked && !isFutureDate) { onToggleSub(sub.id) }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -1252,8 +1655,9 @@ private fun RichChoreCard(
 
 @Composable
 private fun LaundryCard(
-    batch: ChoreEntity,
+    batch: ResolvedChoreItem,
     currentUserId: String,
+    isFutureDate: Boolean,
     onToggleStage: (String) -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
@@ -1314,7 +1718,11 @@ private fun LaundryCard(
                     !stage.completedByUserId.isNullOrBlank() &&
                     stage.completedByUserId != currentUserId
                 Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = !stageLocked) { onToggleStage(stage.id) }.padding(vertical = 8.dp, horizontal = 4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !stageLocked && !isFutureDate) { onToggleStage(stage.id) }
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
@@ -1359,7 +1767,8 @@ private fun HistoryTab(
     onBack: () -> Unit,
     onModeChange: (String) -> Unit,
     onRefresh: () -> Unit,
-    onRequestClearLogs: () -> Unit
+    onRequestClearLogs: () -> Unit,
+    onOpenDateInToday: (String) -> Unit
 ) {
     val timeFmt = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
 
@@ -1393,70 +1802,90 @@ private fun HistoryTab(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
-                    Text("Every completion, edit, subtask check, and laundry stage is logged here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = mode == "DAY", onClick = { onModeChange("DAY") }, label = { Text("Day-wise") })
-                    FilterChip(selected = mode == "ACTIVITY", onClick = { onModeChange("ACTIVITY") }, label = { Text("Activity-wise") })
+                    Column {
+                        Text("Every completion, edit, subtask check, and laundry stage is saved day-wise.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = mode == "DAY", onClick = { onModeChange("DAY") }, label = { Text("Day-wise") })
+                            FilterChip(selected = mode == "ACTIVITY", onClick = { onModeChange("ACTIVITY") }, label = { Text("Activity-wise") })
+                        }
+                    }
                 }
-            }
 
-            if (logs.isEmpty()) {
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            "No activity logged yet. Check off a chore or laundry stage to start your timeline.",
-                            modifier = Modifier.padding(24.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            } else if (mode == "DAY") {
-                val grouped = logs.groupBy { it.dateKey.ifBlank { "Recent" } }
-                grouped.forEach { (dateKey, dayLogs) ->
+                if (logs.isEmpty()) {
                     item {
-                        Text(dateKey, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 6.dp))
-                    }
-                    items(dayLogs, key = { it.id }) { log ->
-                        LogRowCard(log = log, timeText = timeFmt.format(Date(log.completedAtTimestamp)))
-                    }
-                }
-            } else {
-                val grouped = logs.groupBy { it.title }
-                grouped.forEach { (title, actLogs) ->
-                    item {
-                        val last = actLogs.maxByOrNull { it.completedAtTimestamp }
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surface,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                Text(
-                                    "\${actLogs.size} event(s) · Last by \${last?.completedByName ?: "You"}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 4.dp))
-                                actLogs.take(5).forEach { log ->
+                            Text(
+                                "No activity logged yet. Check off a chore or laundry stage to start your day-wise timeline.",
+                                modifier = Modifier.padding(24.dp),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else if (mode == "DAY") {
+                    val grouped = logs
+                        .groupBy { it.dateKey.ifBlank { "Recent" } }
+                        .toSortedMap(compareByDescending { it })
+                    grouped.forEach { (dateKey, dayLogs) ->
+                        val parsedDate = runCatching { LocalDate.parse(dateKey) }.getOrNull()
+                        val displayDate = parsedDate?.format(DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault())) ?: dateKey
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(displayDate, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                if (parsedDate != null) {
+                                    TextButton(
+                                        onClick = { onOpenDateInToday(dateKey) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("View day", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                        items(dayLogs, key = { it.id }) { log ->
+                            LogRowCard(log = log, timeText = timeFmt.format(Date(log.completedAtTimestamp)))
+                        }
+                    }
+                } else {
+                    val grouped = logs.groupBy { it.title }
+                    grouped.forEach { (title, actLogs) ->
+                        item {
+                            val last = actLogs.maxByOrNull { it.completedAtTimestamp }
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                     Text(
-                                        "\${log.dateKey} · \${timeFmt.format(Date(log.completedAtTimestamp))} — \${log.detail} (\${log.completedByName})",
-                                        style = MaterialTheme.typography.bodySmall
+                                        "\${actLogs.size} event(s) · Last by \${last?.completedByName ?: "You"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 4.dp))
+                                    actLogs.take(5).forEach { log ->
+                                        Text(
+                                            "\${log.dateKey} · \${timeFmt.format(Date(log.completedAtTimestamp))} — \${log.detail} (\${log.completedByName})",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
             }
         }
     }
@@ -1546,7 +1975,7 @@ private fun HouseholdTab(
                 }
             }
 
-            // Connected Devices Verification Card (Profile Name + Phone Model + Last Seen!)
+            // Connected Devices Verification Card
             if (state.isPaired) {
                 item {
                     Surface(
@@ -1576,7 +2005,7 @@ private fun HouseholdTab(
                 }
             }
 
-            // Display Name & Theme Card
+            // Profile & Appearance Card
             item {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -1605,7 +2034,7 @@ private fun HouseholdTab(
                 }
             }
 
-            // In-App Self-Update Card
+            // Smooth Direct-Streaming In-App Self-Update Card
             item {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -1618,8 +2047,14 @@ private fun HouseholdTab(
                         Text("Installed version: v\${BuildConfig.VERSION_NAME} (build \${BuildConfig.VERSION_CODE})", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
                         when (val up = state.updateState) {
-                            is UpdateUiState.Idle -> Button(onClick = viewModel::onCheckForUpdates, modifier = Modifier.fillMaxWidth()) { Text("Check for Updates") }
-                            is UpdateUiState.Checking -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            is UpdateUiState.Idle ->
+                                Button(onClick = viewModel::onCheckForUpdates, modifier = Modifier.fillMaxWidth()) {
+                                    Text("Check for Updates")
+                                }
+                            is UpdateUiState.Checking -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text("Checking latest release...", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             is UpdateUiState.UpToDate -> {
                                 Text("You're on the latest version.", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
                                 OutlinedButton(onClick = viewModel::onCheckForUpdates, modifier = Modifier.fillMaxWidth()) { Text("Check Again") }
@@ -1629,12 +2064,67 @@ private fun HouseholdTab(
                                 if (up.release.releaseNotes.isNotBlank()) {
                                     Text(up.release.releaseNotes, style = MaterialTheme.typography.bodySmall)
                                 }
-                                Button(onClick = { viewModel.onDownloadUpdate(up.release) }, modifier = Modifier.fillMaxWidth()) { Text("Update Now") }
+                                Button(onClick = { viewModel.onDownloadUpdate(up.release) }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("Download & Update")
+                                }
                             }
-                            is UpdateUiState.Downloading -> Text(up.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            is UpdateUiState.Downloading -> {
+                                if (up.progress > 0f) {
+                                    LinearProgressIndicator(
+                                        progress = { up.progress },
+                                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)))
+                                }
+                                Text(up.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+                                OutlinedButton(onClick = viewModel::onCancelDownload, modifier = Modifier.fillMaxWidth()) {
+                                    Text("Cancel Download")
+                                }
+                            }
+                            is UpdateUiState.ReadyToInstall -> {
+                                Text(
+                                    if (up.needsPermission) {
+                                        "Update \${up.versionName} downloaded! Enable 'Install unknown apps' in Settings, then return and tap Install Update."
+                                    } else {
+                                        "Update \${up.versionName} is ready to install."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Button(
+                                    onClick = { viewModel.onInstallDownloaded(up.apkFile, up.versionName) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (up.needsPermission) "Allow & Install Update" else "Install Update")
+                                }
+                            }
                             is UpdateUiState.Error -> {
-                                Text(up.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                                OutlinedButton(onClick = viewModel::onCheckForUpdates, modifier = Modifier.fillMaxWidth()) { Text("Retry") }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.08f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        up.message,
+                                        modifier = Modifier.padding(12.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                if (up.release != null) {
+                                    Button(onClick = { viewModel.onDownloadUpdate(up.release) }, modifier = Modifier.fillMaxWidth()) {
+                                        Text("Retry Download")
+                                    }
+                                    OutlinedButton(onClick = viewModel::onCheckForUpdates, modifier = Modifier.fillMaxWidth()) {
+                                        Text("Check Again")
+                                    }
+                                } else {
+                                    OutlinedButton(onClick = viewModel::onCheckForUpdates, modifier = Modifier.fillMaxWidth()) {
+                                        Text("Retry")
+                                    }
+                                }
                             }
                         }
                     }
@@ -1696,7 +2186,7 @@ private fun ConnectedDeviceRow(member: HouseholdMember, isYou: Boolean) {
 private fun AddEditChoreWindow(
     draft: ChoreDraft,
     onBack: () -> Unit,
-    onUpdateDraft: (String?, String?, String?, String?, RecurrenceType?) -> Unit,
+    onUpdateDraft: (String?, String?, String?, String?, RecurrenceType?, String?) -> Unit,
     onClearDraft: () -> Unit,
     onSave: () -> Unit
 ) {
@@ -1747,18 +2237,34 @@ private fun AddEditChoreWindow(
             Text("Schedule", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(RecurrenceType.DAILY to "Daily", RecurrenceType.ALTERNATE_DAY to "Alt Day").forEach { (r, lbl) ->
-                    FilterChip(selected = draft.type == r, onClick = { onUpdateDraft(null, null, null, null, r) }, label = { Text(lbl) })
+                    FilterChip(selected = draft.type == r, onClick = { onUpdateDraft(null, null, null, null, r, null) }, label = { Text(lbl) })
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(RecurrenceType.WEEKEND to "Weekend", RecurrenceType.PIPELINE to "Laundry").forEach { (r, lbl) ->
-                    FilterChip(selected = draft.type == r, onClick = { onUpdateDraft(null, null, null, null, r) }, label = { Text(lbl) })
+                    FilterChip(selected = draft.type == r, onClick = { onUpdateDraft(null, null, null, null, r, null) }, label = { Text(lbl) })
+                }
+            }
+
+            if (draft.type == RecurrenceType.ALTERNATE_DAY) {
+                Text("Alternate Day Pattern", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = draft.scheduledDaysCsv == ChoreScheduleEngine.SCHEDULE_SUN_TUE_THU_SAT,
+                        onClick = { onUpdateDraft(null, null, null, null, null, ChoreScheduleEngine.SCHEDULE_SUN_TUE_THU_SAT) },
+                        label = { Text("Sun, Tue, Thu, Sat") }
+                    )
+                    FilterChip(
+                        selected = draft.scheduledDaysCsv == ChoreScheduleEngine.SCHEDULE_MON_WED_FRI,
+                        onClick = { onUpdateDraft(null, null, null, null, null, ChoreScheduleEngine.SCHEDULE_MON_WED_FRI) },
+                        label = { Text("Mon, Wed, Fri") }
+                    )
                 }
             }
 
             OutlinedTextField(
                 value = draft.title,
-                onValueChange = { onUpdateDraft(it, null, null, null, null) },
+                onValueChange = { onUpdateDraft(it, null, null, null, null, null) },
                 label = { Text(if (draft.type == RecurrenceType.PIPELINE) "Batch name" else "Chore name") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
@@ -1766,21 +2272,21 @@ private fun AddEditChoreWindow(
             if (draft.type != RecurrenceType.PIPELINE) {
                 OutlinedTextField(
                     value = draft.category,
-                    onValueChange = { onUpdateDraft(null, it, null, null, null) },
+                    onValueChange = { onUpdateDraft(null, it, null, null, null, null) },
                     label = { Text("Room / category") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = draft.description,
-                    onValueChange = { onUpdateDraft(null, null, it, null, null) },
+                    onValueChange = { onUpdateDraft(null, null, it, null, null, null) },
                     label = { Text("Notes / description (optional)") },
                     minLines = 2,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = draft.subTasksRaw,
-                    onValueChange = { onUpdateDraft(null, null, null, it, null) },
+                    onValueChange = { onUpdateDraft(null, null, null, it, null, null) },
                     label = { Text("Subtasks (one per line)") },
                     minLines = 3,
                     modifier = Modifier.fillMaxWidth()
@@ -1803,11 +2309,11 @@ private fun AddEditChoreWindow(
     path: 'app/src/test/java/com/hearthsync/app/ConflictResolverTest.kt',
     group: 'Unit Tests',
     language: 'kotlin',
-    summary: 'JUnit tests verifying Earlier Timestamp Wins and deterministic tie-breaking.',
+    summary: 'JUnit tests verifying Earlier Timestamp Wins on per-date completions and subtask merging.',
     content: `package com.hearthsync.app
 
-import com.hearthsync.app.data.local.entity.ChoreEntity
-import com.hearthsync.app.data.local.entity.RecurrenceType
+import com.hearthsync.app.data.local.entity.ChoreCompletionEntity
+import com.hearthsync.app.data.local.entity.SubTaskItem
 import com.hearthsync.app.data.local.entity.SyncStatus
 import com.hearthsync.app.domain.engine.ConflictResolver
 import org.junit.Assert.assertEquals
@@ -1815,26 +2321,60 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConflictResolverTest {
-    private fun sampleChore(completed: Boolean, userId: String?, ts: Long?) = ChoreEntity(
-        id = "vessel_wash_morning",
-        title = "Vessel Wash – Morning",
-        category = "Kitchen",
-        recurrenceType = RecurrenceType.DAILY,
+    private fun sampleCompletion(
+        completed: Boolean,
+        userId: String?,
+        ts: Long?,
+        subs: List<SubTaskItem> = emptyList()
+    ) = ChoreCompletionEntity(
+        id = "vessel_wash_morning__D-2026-12-28",
+        choreId = "vessel_wash_morning",
+        cycleKey = "D-2026-12-28",
+        completedDateKey = if (completed) "2026-12-28" else "",
         isCompleted = completed,
         completedByUserId = userId,
+        completedByName = userId,
         completedAtTimestamp = ts,
+        subTaskStates = subs,
+        lastUpdatedTimestamp = ts ?: 0L,
         syncStatus = SyncStatus.PENDING_UPLOAD
     )
 
     @Test
     fun earlierTimestampStrictlyWins_userABeatsUserB() {
-        val result = ConflictResolver.resolve(
-            local = sampleChore(true, "user_b", 1_766_743_725_000L),
-            remote = sampleChore(true, "user_a", 1_766_743_512_000L)
+        val result = ConflictResolver.resolveCompletion(
+            local = sampleCompletion(true, "user_b", 1_766_743_725_000L),
+            remote = sampleCompletion(true, "user_a", 1_766_743_512_000L)
         )
         assertTrue(result.hadConflict)
         assertEquals("user_a", result.winner.completedByUserId)
         assertEquals(SyncStatus.SYNCED, result.winner.syncStatus)
+    }
+
+    @Test
+    fun subtasksMergeIndependentChecks() {
+        val local = sampleCompletion(
+            completed = false,
+            userId = null,
+            ts = 100L,
+            subs = listOf(
+                SubTaskItem("s1", "Fans", true, "user_a", "A", 100L),
+                SubTaskItem("s2", "Monitor", false)
+            )
+        )
+        val remote = sampleCompletion(
+            completed = false,
+            userId = null,
+            ts = 200L,
+            subs = listOf(
+                SubTaskItem("s1", "Fans", false),
+                SubTaskItem("s2", "Monitor", true, "user_b", "B", 200L)
+            )
+        )
+        val result = ConflictResolver.resolveCompletion(local, remote)
+        assertTrue(result.winner.isCompleted)
+        assertEquals("user_a", result.winner.subTaskStates.first { it.id == "s1" }.completedByUserId)
+        assertEquals("user_b", result.winner.subTaskStates.first { it.id == "s2" }.completedByUserId)
     }
 }
 `,
@@ -1843,12 +2383,12 @@ class ConflictResolverTest {
     path: 'app/src/test/java/com/hearthsync/app/ChoreScheduleEngineTest.kt',
     group: 'Unit Tests',
     language: 'kotlin',
-    summary: 'JUnit tests verifying alternate-day 48h cycle and midnight rollover archiving.',
+    summary: 'JUnit tests verifying Sun/Tue/Thu/Sat alternate schedule, shared Sat+Sun weekend cycles across year boundaries, and daily independence.',
     content: `package com.hearthsync.app
 
+import com.hearthsync.app.data.local.entity.ChoreCompletionEntity
 import com.hearthsync.app.data.local.entity.ChoreEntity
 import com.hearthsync.app.data.local.entity.RecurrenceType
-import com.hearthsync.app.data.local.entity.SyncStatus
 import com.hearthsync.app.domain.engine.ChoreScheduleEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1858,44 +2398,66 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 class ChoreScheduleEngineTest {
-    private val zone = ZoneId.of("UTC")
-    private val engine = ChoreScheduleEngine { zone }
+    private val engine = ChoreScheduleEngine { ZoneId.of("UTC") }
 
     @Test
-    fun alternateDaySweeping_tracks48HourCycle() {
-        val sat = LocalDate.of(2026, 12, 26)
+    fun alternateDay_defaultPatternIsSunTueThuSat() {
         val sweeping = ChoreEntity(
             id = "sweeping_house",
             title = "Sweeping the House",
-            category = "Floors",
             recurrenceType = RecurrenceType.ALTERNATE_DAY,
-            isCompleted = true,
-            lastCompletedDateKey = sat.toString()
+            scheduledDaysCsv = ChoreScheduleEngine.SCHEDULE_SUN_TUE_THU_SAT
         )
-        assertFalse(engine.isAlternateDayDue(sweeping, sat.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()))
-        assertTrue(engine.isAlternateDayDue(sweeping, sat.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli()))
+        // Dec 2026: Sun 27, Mon 28, Tue 29, Wed 30, Thu 31, Fri Jan 1, Sat Jan 2
+        assertTrue(engine.isChoreScheduledOnDate(sweeping, LocalDate.of(2026, 12, 27)))
+        assertFalse(engine.isChoreScheduledOnDate(sweeping, LocalDate.of(2026, 12, 28)))
+        assertTrue(engine.isChoreScheduledOnDate(sweeping, LocalDate.of(2026, 12, 29)))
+        assertFalse(engine.isChoreScheduledOnDate(sweeping, LocalDate.of(2026, 12, 30)))
+        assertTrue(engine.isChoreScheduledOnDate(sweeping, LocalDate.of(2026, 12, 31)))
+        assertFalse(engine.isChoreScheduledOnDate(sweeping, LocalDate.of(2027, 1, 1)))
+        assertTrue(engine.isChoreScheduledOnDate(sweeping, LocalDate.of(2027, 1, 2)))
     }
 
     @Test
-    fun midnightRollover_archivesPendingDailyChoreSafely() {
-        val sat = LocalDate.of(2026, 12, 26)
-        val satMs = sat.atStartOfDay(zone).toInstant().toEpochMilli()
-        val sunMs = sat.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-        val morning = ChoreEntity(
-            id = "vessel_wash_morning",
-            title = "Vessel Wash – Morning",
-            category = "Kitchen",
-            recurrenceType = RecurrenceType.DAILY,
+    fun weekendCycle_sharesSaturdayAndSundayAcrossYearBoundary() {
+        val sat = LocalDate.of(2022, 12, 31)
+        val sun = LocalDate.of(2023, 1, 1)
+        val dusting = ChoreEntity(
+            id = "dusting",
+            title = "Dusting",
+            recurrenceType = RecurrenceType.WEEKEND
+        )
+        assertTrue(engine.isChoreScheduledOnDate(dusting, sat))
+        assertTrue(engine.isChoreScheduledOnDate(dusting, sun))
+        assertFalse(engine.isChoreScheduledOnDate(dusting, LocalDate.of(2023, 1, 2)))
+        assertEquals("W-2022-12-31", engine.cycleKeyFor(dusting, sat))
+        assertEquals("W-2022-12-31", engine.cycleKeyFor(dusting, sun))
+
+        val completedOnSat = ChoreCompletionEntity(
+            id = engine.completionIdFor("dusting", "W-2022-12-31"),
+            choreId = "dusting",
+            cycleKey = "W-2022-12-31",
+            completedDateKey = "2022-12-31",
             isCompleted = true,
             completedByUserId = "user_a",
-            completedAtTimestamp = satMs + 3_600_000L,
-            lastResetTimestamp = satMs,
-            syncStatus = SyncStatus.PENDING_UPLOAD
+            completedByName = "Roshan",
+            completedAtTimestamp = 1000L
         )
-        val result = engine.computeRollover(listOf(morning), sunMs)
-        assertEquals(1, result.resetCount)
-        assertFalse(result.updatedChores.first().isCompleted)
-        assertEquals(1, result.archivedLogs.size)
+        val sunView = engine.resolveChoreForDate(dusting, completedOnSat, sun)
+        assertTrue(sunView.isCompleted)
+        assertTrue(engine.buildCompletionBadgeDatePrefix(sunView, sun).isNotEmpty())
+        assertEquals("", engine.buildCompletionBadgeDatePrefix(sunView, sat))
+    }
+
+    @Test
+    fun dailyChores_haveIndependentCycleKeysPerDate() {
+        val wash = ChoreEntity(
+            id = "vessel_wash_morning",
+            title = "Vessel Wash – Morning",
+            recurrenceType = RecurrenceType.DAILY
+        )
+        assertEquals("D-2026-12-27", engine.cycleKeyFor(wash, LocalDate.of(2026, 12, 27)))
+        assertEquals("D-2026-12-28", engine.cycleKeyFor(wash, LocalDate.of(2026, 12, 28)))
     }
 }
 `,
@@ -1904,11 +2466,11 @@ class ChoreScheduleEngineTest {
     path: 'FIREBASE_SETUP.md',
     group: 'Setup Guide',
     language: 'markdown',
-    summary: 'Updated Firestore rules (incl. Clear Logs delete), Console inspection guide, and v1.3.1 in-app APK updater steps.',
-    content: `# HearthSync v1.3.1 — Firebase Spark & In-App Self-Update Guide
+    summary: 'Updated Firestore rules, per-date completions subcollection notes, and v1.4.0 direct-streaming APK updater guide.',
+    content: `# HearthSync v1.4.0 — Firebase Spark & In-App Self-Update Guide
 
 ## 1. Firestore Security Rules (Free Spark Plan)
-In **Databases & Storage → Firestore Database → Rules**, publish:
+In **Databases & Storage → Firestore Database → Rules**, publish (no changes needed if you already published v1.3.x rules!):
 
 \`\`\`javascript
 rules_version = '2';
@@ -1937,25 +2499,27 @@ service cloud.firestore {
 }
 \`\`\`
 
-## 2. How to Check Logs, Chores & Connected Phones in Firebase
-1. Open Firebase Console → **Databases & Storage → Firestore Database → Data**.
-2. Click **inviteCodes** → find your 6-character code → note the \`householdId\`.
-3. Click **households** → your \`householdId\`:
-   - **members**: every paired phone (Profile Name, Device Model, Android version, App version, \`lastActiveAt\`).
-   - **chores**: live state of every chore (\`isCompleted\`, \`subTasks\`, \`isDeleted\`).
-   - **activityLogs**: every check, edit, delete, and laundry stage log.
+## 2. Firestore Collections (v1.4.0)
+Inside **households → \`<householdId>\`**:
+- **members**: every paired phone (Profile Name, Device Model, Android version, App version, \`lastActiveAt\`).
+- **chores**: chore templates & schedules (incl. \`scheduledDaysCsv\`, e.g. \`"SUN,TUE,THU,SAT"\`).
+- **completions**: per-date / per-cycle completion records (\`D-YYYY-MM-DD\`, \`A-YYYY-MM-DD\`, shared \`W-YYYY-MM-DD\` for Sat & Sun, \`P-<choreId>\` for laundry). Covered automatically by the existing \`{sub=**}\` rule!
+- **activityLogs**: day-wise activity timeline (completed, unchecked, subtask, created, edited, deleted).
 
-## 3. How Play Store-Style In-App Updates Work (100% Free)
-1. Always sign your APKs with the **same keystore** (via **Build → Generate Signed Bundle / APK**) so Android updates in place without wiping data.
-2. Bump \`versionCode\` (e.g. \`4 -> 5\`) and \`versionName\` (e.g. \`"1.3.1"\`) in \`app/build.gradle.kts\`.
-3. Upload the new \`.apk\` file to a free **public GitHub Release** to get a direct HTTPS URL, e.g.:
-   \`https://github.com/YOUR_NAME/hearthsync/releases/download/v1.3.1/app-release.apk\`
-4. In Firestore, open collection \`appUpdates\` → document \`latest\`, and update:
-   - \`versionCode\`: \`5\` (number)
-   - \`versionName\`: \`"1.3.1"\` (string)
-   - \`downloadUrl\`: your direct HTTPS \`.apk\` link (string)
-   - \`releaseNotes\`: short summary of changes (string)
-5. On either phone: **Household → App Updates → Check for Updates → Update Now**. Android downloads the APK with live progress % and opens the system **Update** prompt.
+## 3. Smooth In-App Updates (v1.4.0, 100% Free)
+v1.4.0 replaces Android \`DownloadManager\` with a direct streaming HTTPS downloader featuring live \`%\` + MB progress, Cancel button, APK verification, and clear error messages.
+
+1. Always sign APKs with the **same keystore** (**Build → Generate Signed Bundle / APK**) so Android updates in place without losing data.
+2. Bump \`versionCode\` (\`6\`) and \`versionName\` (\`"1.4.0"\`) — already set in \`app/build.gradle.kts\`.
+3. Create a **Public GitHub Release** tagged \`v1.4.0\` and upload \`app-release.apk\` to get a direct link like:
+   \`https://github.com/YOUR_NAME/YOUR_REPO/releases/download/v1.4.0/app-release.apk\`
+   *(Make sure the GitHub repo is **Public**, otherwise the downloader returns HTTP 404/403.)*
+4. In Firestore, open \`appUpdates\` → \`latest\`, and update:
+   - \`versionCode\`: \`6\` (number)
+   - \`versionName\`: \`"1.4.0"\` (string)
+   - \`downloadUrl\`: your direct HTTPS \`.apk\` release URL (string)
+   - \`releaseNotes\`: short summary (string)
+5. On either phone: **Household → App Updates → Check for Updates → Download & Update**.
 `,
   },
 ];

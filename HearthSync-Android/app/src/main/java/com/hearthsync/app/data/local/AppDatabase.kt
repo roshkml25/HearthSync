@@ -3,8 +3,11 @@ package com.hearthsync.app.data.local
 import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.hearthsync.app.data.local.converter.ChoreTypeConverters
 import com.hearthsync.app.data.local.dao.ChoreDao
+import com.hearthsync.app.data.local.entity.ChoreCompletionEntity
 import com.hearthsync.app.data.local.entity.ChoreEntity
 import com.hearthsync.app.data.local.entity.ChoreLogEntity
 import com.hearthsync.app.data.local.entity.RecurrenceType
@@ -13,8 +16,8 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 @Database(
-    entities = [ChoreEntity::class, ChoreLogEntity::class],
-    version = 3,
+    entities = [ChoreEntity::class, ChoreCompletionEntity::class, ChoreLogEntity::class],
+    version = 4,
     exportSchema = true
 )
 @TypeConverters(ChoreTypeConverters::class)
@@ -24,10 +27,41 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         const val DATABASE_NAME = "hearthsync.db"
 
+        /** Preserves all existing chores & logs while upgrading from v3 to v4 per-date completion storage. */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE chores ADD COLUMN scheduledDaysCsv TEXT NOT NULL DEFAULT 'SUN,TUE,THU,SAT'"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS chore_completions (
+                        id TEXT NOT NULL,
+                        choreId TEXT NOT NULL,
+                        cycleKey TEXT NOT NULL,
+                        completedDateKey TEXT NOT NULL,
+                        isCompleted INTEGER NOT NULL,
+                        completedByUserId TEXT,
+                        completedByName TEXT,
+                        completedAtTimestamp INTEGER,
+                        subTaskStates TEXT NOT NULL,
+                        lastUpdatedTimestamp INTEGER NOT NULL,
+                        pendingUncheck INTEGER NOT NULL,
+                        syncStatus TEXT NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chore_completions_choreId ON chore_completions (choreId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chore_completions_cycleKey ON chore_completions (cycleKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chore_completions_completedDateKey ON chore_completions (completedDateKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_chore_completions_syncStatus ON chore_completions (syncStatus)")
+            }
+        }
+
         fun defaultChores(nowMs: Long = System.currentTimeMillis()): List<ChoreEntity> {
             val today = LocalDate.now()
             val startOfDay = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-            val twoDaysAgoKey = today.minusDays(2).toString()
 
             return listOf(
                 ChoreEntity(
@@ -70,11 +104,11 @@ abstract class AppDatabase : RoomDatabase() {
                     id = "sweeping_house",
                     title = "Sweeping the House",
                     category = "Floors",
-                    description = "Sweep all rooms every alternate day (48-hour cycle).",
+                    description = "Sweep all rooms on alternate days (Sun, Tue, Thu, Sat).",
                     recurrenceType = RecurrenceType.ALTERNATE_DAY,
+                    scheduledDaysCsv = "SUN,TUE,THU,SAT",
                     lastResetTimestamp = startOfDay,
-                    lastUpdatedTimestamp = nowMs,
-                    lastCompletedDateKey = twoDaysAgoKey
+                    lastUpdatedTimestamp = nowMs
                 ),
                 ChoreEntity(
                     id = "clean_toilets_basins",

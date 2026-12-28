@@ -1,7 +1,7 @@
-# HearthSync v1.3.1 — Firebase Spark & In-App Self-Update Guide
+# HearthSync v1.4.0 — Firebase Spark & In-App Self-Update Guide
 
 ## 1. Firestore Security Rules (Free Spark Plan)
-In **Databases & Storage → Firestore Database → Rules**, publish:
+In **Databases & Storage → Firestore Database → Rules**, publish (no changes needed if you already published v1.3.x rules!):
 
 ```javascript
 rules_version = '2';
@@ -30,22 +30,24 @@ service cloud.firestore {
 }
 ```
 
-## 2. How to Check Logs, Chores & Connected Phones in Firebase
-1. Open Firebase Console → **Databases & Storage → Firestore Database → Data**.
-2. Click **inviteCodes** → find your 6-character code → note the `householdId`.
-3. Click **households** → your `householdId`:
-   - **members**: every paired phone (Profile Name, Device Model, Android version, App version, `lastActiveAt`).
-   - **chores**: live state of every chore (`isCompleted`, `subTasks`, `isDeleted`).
-   - **activityLogs**: every check, edit, delete, and laundry stage log.
+## 2. Firestore Collections (v1.4.0)
+Inside **households → `<householdId>`**:
+- **members**: every paired phone (Profile Name, Device Model, Android version, App version, `lastActiveAt`).
+- **chores**: chore templates & schedules (incl. `scheduledDaysCsv`, e.g. `"SUN,TUE,THU,SAT"`).
+- **completions**: per-date / per-cycle completion records (`D-YYYY-MM-DD`, `A-YYYY-MM-DD`, shared `W-YYYY-MM-DD` for Sat & Sun, `P-<choreId>` for laundry). Covered automatically by the existing `{sub=**}` rule!
+- **activityLogs**: day-wise activity timeline (completed, unchecked, subtask, created, edited, deleted).
 
-## 3. How Play Store-Style In-App Updates Work (100% Free)
-1. Always sign your APKs with the **same keystore** (via **Build → Generate Signed Bundle / APK**) so Android updates in place without wiping data.
-2. Bump `versionCode` (e.g. `4 -> 5`) and `versionName` (e.g. `"1.3.1"`) in `app/build.gradle.kts`.
-3. Upload the new `.apk` file to a free **public GitHub Release** to get a direct HTTPS URL, e.g.:
-   `https://github.com/YOUR_NAME/hearthsync/releases/download/v1.3.1/app-release.apk`
-4. In Firestore, open collection `appUpdates` → document `latest`, and update:
-   - `versionCode`: `5` (number)
-   - `versionName`: `"1.3.1"` (string)
-   - `downloadUrl`: your direct HTTPS `.apk` link (string)
-   - `releaseNotes`: short summary of changes (string)
-5. On either phone: **Household → App Updates → Check for Updates → Update Now**. Android downloads the APK with live progress % and opens the system **Update** prompt.
+## 3. Smooth In-App Updates (v1.4.0, 100% Free)
+v1.4.0 replaces Android `DownloadManager` with a direct streaming HTTPS downloader featuring live `%` + MB progress, Cancel button, APK verification, and clear error messages.
+
+1. Always sign APKs with the **same keystore** (**Build → Generate Signed Bundle / APK**) so Android updates in place without losing data.
+2. Bump `versionCode` (`6`) and `versionName` (`"1.4.0"`) — already set in `app/build.gradle.kts`.
+3. Create a **Public GitHub Release** tagged `v1.4.0` and upload `app-release.apk` to get a direct link like:
+   `https://github.com/YOUR_NAME/YOUR_REPO/releases/download/v1.4.0/app-release.apk`
+   *(Make sure the GitHub repo is **Public**, otherwise the downloader returns HTTP 404/403.)*
+4. In Firestore, open `appUpdates` → `latest`, and update:
+   - `versionCode`: `6` (number)
+   - `versionName`: `"1.4.0"` (string)
+   - `downloadUrl`: your direct HTTPS `.apk` release URL (string)
+   - `releaseNotes`: short summary (string)
+5. On either phone: **Household → App Updates → Check for Updates → Download & Update**.

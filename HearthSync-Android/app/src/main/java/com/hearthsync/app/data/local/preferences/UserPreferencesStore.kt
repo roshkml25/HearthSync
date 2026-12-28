@@ -23,7 +23,8 @@ data class UserPrefs(
     val householdId: String = "",
     val inviteCode: String = "",
     val themeMode: String = "LIGHT", // LIGHT, DARK, SYSTEM
-    val hasSeededDefaults: Boolean = false
+    val hasSeededDefaults: Boolean = false,
+    val hasBackfilledCompletionsV4: Boolean = false
 )
 
 @Singleton
@@ -38,6 +39,7 @@ class UserPreferencesStore @Inject constructor(
         val INVITE_CODE = stringPreferencesKey("invite_code")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val HAS_SEEDED = booleanPreferencesKey("has_seeded_defaults_v3")
+        val HAS_BACKFILLED_V4 = booleanPreferencesKey("has_backfilled_completions_v4")
     }
 
     val prefsFlow: Flow<UserPrefs> = context.dataStore.data
@@ -52,7 +54,8 @@ class UserPreferencesStore @Inject constructor(
                 householdId = p[Keys.HOUSEHOLD_ID].orEmpty(),
                 inviteCode = p[Keys.INVITE_CODE].orEmpty(),
                 themeMode = p[Keys.THEME_MODE] ?: "LIGHT",
-                hasSeededDefaults = p[Keys.HAS_SEEDED] ?: false
+                hasSeededDefaults = p[Keys.HAS_SEEDED] ?: false,
+                hasBackfilledCompletionsV4 = p[Keys.HAS_BACKFILLED_V4] ?: false
             )
         }
 
@@ -85,6 +88,12 @@ class UserPreferencesStore @Inject constructor(
     suspend fun markSeededDefaults(seeded: Boolean = true) {
         runCatching {
             context.dataStore.edit { p -> p[Keys.HAS_SEEDED] = seeded }
+        }
+    }
+
+    suspend fun markBackfilledV4(done: Boolean = true) {
+        runCatching {
+            context.dataStore.edit { p -> p[Keys.HAS_BACKFILLED_V4] = done }
         }
     }
 }

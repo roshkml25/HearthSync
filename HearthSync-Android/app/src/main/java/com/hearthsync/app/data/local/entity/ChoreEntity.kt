@@ -65,6 +65,39 @@ data class ChoreEntity(
     val isCustom: Boolean = false,
     val isDeleted: Boolean = false,
     val pendingUncheck: Boolean = false,
+    val syncStatus: SyncStatus = SyncStatus.SYNCED,
+    /** Explicit weekday CSV for ALTERNATE_DAY chores (default: "SUN,TUE,THU,SAT"). */
+    val scheduledDaysCsv: String = "SUN,TUE,THU,SAT"
+)
+
+/**
+ * Per-date / per-cycle completion record stored in Room & Firestore.
+ * - DAILY:         cycleKey = "D-2026-12-28"
+ * - ALTERNATE_DAY: cycleKey = "A-2026-12-27"
+ * - WEEKEND:       cycleKey = "W-2026-12-26" (shared by BOTH Saturday & Sunday!)
+ * - PIPELINE:      cycleKey = "P-<choreId>"
+ */
+@Entity(
+    tableName = "chore_completions",
+    indices = [
+        Index(value = ["choreId"]),
+        Index(value = ["cycleKey"]),
+        Index(value = ["completedDateKey"]),
+        Index(value = ["syncStatus"])
+    ]
+)
+data class ChoreCompletionEntity(
+    @PrimaryKey val id: String = "",
+    val choreId: String = "",
+    val cycleKey: String = "",
+    val completedDateKey: String = "",
+    val isCompleted: Boolean = false,
+    val completedByUserId: String? = null,
+    val completedByName: String? = null,
+    val completedAtTimestamp: Long? = null,
+    val subTaskStates: List<SubTaskItem> = emptyList(),
+    val lastUpdatedTimestamp: Long = 0L,
+    val pendingUncheck: Boolean = false,
     val syncStatus: SyncStatus = SyncStatus.SYNCED
 )
 

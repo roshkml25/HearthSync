@@ -3,6 +3,7 @@ package com.hearthsync.app.ui
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.hearthsync.app.data.local.entity.ChoreCompletionEntity
 import com.hearthsync.app.data.local.entity.ChoreEntity
 import com.hearthsync.app.data.local.entity.ChoreLogEntity
 import com.hearthsync.app.data.local.entity.HouseholdMember
@@ -12,7 +13,10 @@ import com.hearthsync.app.data.remote.AppReleaseInfo
 import com.hearthsync.app.data.remote.AppUpdateManager
 import com.hearthsync.app.data.remote.NetworkMonitor
 import com.hearthsync.app.data.remote.UpdateCheckResult
+import com.hearthsync.app.data.remote.UpdateProgressEvent
 import com.hearthsync.app.data.repository.ChoreRepositoryImpl
+import com.hearthsync.app.domain.engine.ChoreScheduleEngine
+import com.hearthsync.app.domain.engine.ResolvedChoreItem
 import com.hearthsync.app.worker.SyncChoresWorker
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -27,6 +31,8 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
+import java.time.LocalDate
 import javax.inject.Inject
 
 sealed interface UpdateUiState {
@@ -34,8 +40,20 @@ sealed interface UpdateUiState {
     data object Checking : UpdateUiState
     data object UpToDate : UpdateUiState
     data class Available(val release: AppReleaseInfo) : UpdateUiState
-    data class Downloading(val message: String) : UpdateUiState
-    data class Error(val message: String) : UpdateUiState
+    data class Downloading(
+        val progress: Float,
+        val message: String,
+        val release: AppReleaseInfo
+    ) : UpdateUiState
+    data class ReadyToInstall(
+        val apkFile: File,
+        val versionName: String,
+        val needsPermission: Boolean
+    ) : UpdateUiState
+    data class Error(
+        val message: String,
+        val release: AppReleaseInfo? = null
+    ) : UpdateUiState
 }
 
 /** Preserves every character typed in the Add / Edit Chore window even if the user navigates back and returns. */
@@ -46,20 +64,26 @@ data class ChoreDraft(
     val description: String = "",
     val subTasksRaw: String = "",
     val type: RecurrenceType = RecurrenceType.DAILY,
+    val scheduledDaysCsv: String = ChoreScheduleEngine.SCHEDULE_SUN_TUE_THU_SAT,
     val hasUserEdits: Boolean = false
 )
 
 private data class CoreDataBundle(
     val chores: List<ChoreEntity>,
+    val completions: List<ChoreCompletionEntity>,
     val logs: List<ChoreLogEntity>,
     val prefs: UserPrefs,
-    val members: List<HouseholdMember>,
-    val isOnline: Boolean
+    val members: List<HouseholdMember>
+)
+
+private data class EnvironmentBundle(
+    val isOnline: Boolean,
+    val selectedDate: LocalDate,
+    val pending: Int,
+    val isSyncing: Boolean
 )
 
 private data class UiControlBundle(
-    val pending: Int,
-    val isSyncing: Boolean,
     val toast: String?,
     val update: UpdateUiState,
     val historyMode: String
@@ -73,17 +97,18 @@ private data class DraftBundle(
 )
 
 data class HearthSyncUiState(
-    val todayPriority: List<ChoreEntity> = emptyList(),
-    val laundryPipelines: List<ChoreEntity> = emptyList(),
-    val weekendChores: List<ChoreEntity> = emptyList(),
+    val selectedDate: LocalDate = LocalDate.now(),
+    val isToday: Boolean = true,
+    val isFutureDate: Boolean = false,
+    val dailyItems: List<ResolvedChoreItem> = emptyList(),
+    val alternateItems: List<ResolvedChoreItem> = emptyList(),
+    val weekendItems: List<ResolvedChoreItem> = emptyList(),
+    val laundryItems: List<ResolvedChoreItem> = emptyList(),
+    val unscheduledItems: List<ResolvedChoreItem> = emptyList(),
     val logs: List<ChoreLogEntity> = emptyList(),
     val members: List<HouseholdMember> = emptyList(),
     val prefs: UserPrefs = UserPrefs(),
     val prefsLoaded: Boolean = false,
-    val dailyDone: Int = 0,
-    val dailyTotal: Int = 0,
-    val weekendDone: Int = 0,
-    val weekendTotal: Int = 0,
     val allEodDone: Boolean = false,
     val isOnline: Boolean = true,
     val isPaired: Boolean = false,
@@ -103,10 +128,12 @@ class MainViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: ChoreRepositoryImpl,
     private val networkMonitor: NetworkMonitor,
-    private val updateManager: AppUpdateManager
+    private val updateManager: AppUpdateManager,
+    private val scheduleEngine: ChoreScheduleEngine
 ) : ViewModel() {
 
     private val lastTapMs = mutableMapOf<String, Long>()
+    private val selectedDateFlow = MutableStateFlow(LocalDate.now())
     private val isSyncingFlow = MutableStateFlow(false)
     private val toastFlow = MutableStateFlow<String?>(null)
     private val updateFlow = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
@@ -116,6 +143,7 @@ class MainViewModel @Inject constructor(
     private val displayNameDraftFlow = MutableStateFlow("")
     private val prefsLoadedFlow = MutableStateFlow(false)
     private var nameInitialized = false
+    private var lastAttemptedRelease: AppReleaseInfo? = null
 
     private val membersFlow = repository.observePrefs()
         .map { it.householdId }
@@ -132,7 +160,7 @@ class MainViewModel @Inject constructor(
                 }
             }
         }
-        // Live real-time Firestore listeners for BOTH chores & activityLogs whenever paired!
+        // Live real-time Firestore listeners for chores, per-date completions, AND activityLogs!
         repository.observePrefs()
             .map { it.householdId }
             .distinctUntilChanged()
@@ -142,22 +170,29 @@ class MainViewModel @Inject constructor(
 
     private val coreFlow = combine(
         repository.observeChores(),
+        repository.observeCompletions(),
         repository.observeAllLogs(),
         repository.observePrefs(),
-        membersFlow,
-        networkMonitor.isOnline
-    ) { chores, logs, prefs, members, online ->
-        CoreDataBundle(chores, logs, prefs, members, online)
+        membersFlow
+    ) { chores, completions, logs, prefs, members ->
+        CoreDataBundle(chores, completions, logs, prefs, members)
+    }
+
+    private val envFlow = combine(
+        networkMonitor.isOnline,
+        selectedDateFlow,
+        repository.observePendingUploadCount(),
+        isSyncingFlow
+    ) { online, selectedDate, pending, syncing ->
+        EnvironmentBundle(online, selectedDate, pending, syncing)
     }
 
     private val controlsFlow = combine(
-        repository.observePendingUploadCount(),
-        isSyncingFlow,
         toastFlow,
         updateFlow,
         historyModeFlow
-    ) { pending, syncing, toast, update, historyMode ->
-        UiControlBundle(pending, syncing, toast, update, historyMode)
+    ) { toast, update, historyMode ->
+        UiControlBundle(toast, update, historyMode)
     }
 
     private val draftsFlow = combine(
@@ -169,30 +204,47 @@ class MainViewModel @Inject constructor(
         DraftBundle(draft, joinCode, nameDraft, prefsLoaded)
     }
 
-    val uiState: StateFlow<HearthSyncUiState> = combine(coreFlow, controlsFlow, draftsFlow) { core, ctrl, drafts ->
-        val priority = core.chores.filter { it.recurrenceType == RecurrenceType.DAILY || it.recurrenceType == RecurrenceType.ALTERNATE_DAY }
-        val laundry = core.chores.filter { it.recurrenceType == RecurrenceType.PIPELINE }
-        val weekend = core.chores.filter { it.recurrenceType == RecurrenceType.WEEKEND }
-        val dailyOnly = core.chores.filter { it.recurrenceType == RecurrenceType.DAILY }
-        val eodDone = dailyOnly.filter { it.isEodRequired }.let { it.isNotEmpty() && it.all { c -> c.isCompleted } }
+    val uiState: StateFlow<HearthSyncUiState> = combine(
+        coreFlow,
+        envFlow,
+        controlsFlow,
+        draftsFlow
+    ) { core, env, ctrl, drafts ->
+        val today = LocalDate.now()
+        val selectedDate = env.selectedDate
+        val compMap = core.completions.associateBy { it.id }
+
+        val resolved = core.chores.map { chore ->
+            val cycleKey = scheduleEngine.cycleKeyFor(chore, selectedDate)
+            val compId = scheduleEngine.completionIdFor(chore.id, cycleKey)
+            scheduleEngine.resolveChoreForDate(chore, compMap[compId], selectedDate)
+        }
+
+        val dailyItems = resolved.filter { it.recurrenceType == RecurrenceType.DAILY }
+        val alternateItems = resolved.filter { it.recurrenceType == RecurrenceType.ALTERNATE_DAY && it.isScheduledOnDate }
+        val weekendItems = resolved.filter { it.recurrenceType == RecurrenceType.WEEKEND && it.isScheduledOnDate }
+        val laundryItems = resolved.filter { it.recurrenceType == RecurrenceType.PIPELINE }
+        val unscheduledItems = resolved.filter { !it.isScheduledOnDate }
+        val eodDone = dailyItems.filter { it.isEodRequired }.let { it.isNotEmpty() && it.all { c -> c.isCompleted } }
 
         HearthSyncUiState(
-            todayPriority = priority,
-            laundryPipelines = laundry,
-            weekendChores = weekend,
+            selectedDate = selectedDate,
+            isToday = selectedDate == today,
+            isFutureDate = selectedDate.isAfter(today),
+            dailyItems = dailyItems,
+            alternateItems = alternateItems,
+            weekendItems = weekendItems,
+            laundryItems = laundryItems,
+            unscheduledItems = unscheduledItems,
             logs = core.logs,
             members = core.members,
             prefs = core.prefs,
             prefsLoaded = drafts.prefsLoaded,
-            dailyDone = dailyOnly.count { it.isCompleted },
-            dailyTotal = dailyOnly.size,
-            weekendDone = weekend.count { it.isCompleted },
-            weekendTotal = weekend.size,
             allEodDone = eodDone,
-            isOnline = core.isOnline,
+            isOnline = env.isOnline,
             isPaired = core.prefs.householdId.isNotBlank(),
-            pendingUploadCount = ctrl.pending,
-            isSyncing = ctrl.isSyncing,
+            pendingUploadCount = env.pending,
+            isSyncing = env.isSyncing,
             updateState = ctrl.update,
             historyMode = ctrl.historyMode,
             choreDraft = drafts.choreDraft,
@@ -202,7 +254,21 @@ class MainViewModel @Inject constructor(
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), HearthSyncUiState())
 
+    fun formatScheduleLabel(csv: String): String = scheduleEngine.formatScheduleLabel(csv)
+    fun formatShortDate(date: LocalDate): String = scheduleEngine.formatShortDate(date)
+    fun completionDatePrefix(item: ResolvedChoreItem, viewingDate: LocalDate): String =
+        scheduleEngine.buildCompletionBadgeDatePrefix(item, viewingDate)
+
     fun clearToast() { toastFlow.value = null }
+
+    fun onPrevDate() { selectedDateFlow.value = selectedDateFlow.value.minusDays(1) }
+    fun onNextDate() { selectedDateFlow.value = selectedDateFlow.value.plusDays(1) }
+    fun onSelectDate(date: LocalDate) { selectedDateFlow.value = date }
+    fun onJumpToToday() { selectedDateFlow.value = LocalDate.now() }
+    fun onJumpToDateKey(dateKey: String) {
+        val parsed = runCatching { LocalDate.parse(dateKey) }.getOrNull() ?: return
+        selectedDateFlow.value = parsed
+    }
 
     fun setHistoryMode(mode: String) { historyModeFlow.value = mode }
     fun setJoinCodeDraft(code: String) { joinCodeDraftFlow.value = code.uppercase().take(6) }
@@ -210,14 +276,12 @@ class MainViewModel @Inject constructor(
 
     fun openAddDraft(defaultType: RecurrenceType) {
         val current = choreDraftFlow.value
-        // Keep unsaved new-chore draft intact if user pressed Back earlier!
-        if (current.editingChoreId == null && current.hasUserEdits) {
-            return
-        }
+        if (current.editingChoreId == null && current.hasUserEdits) return
         choreDraftFlow.value = ChoreDraft(type = defaultType)
     }
 
-    fun openEditDraft(chore: ChoreEntity) {
+    fun openEditDraft(item: ResolvedChoreItem) {
+        val chore = item.chore
         choreDraftFlow.value = ChoreDraft(
             editingChoreId = chore.id,
             title = if (chore.recurrenceType == RecurrenceType.PIPELINE) (chore.batchLabel ?: chore.title) else chore.title,
@@ -225,6 +289,7 @@ class MainViewModel @Inject constructor(
             description = chore.description,
             subTasksRaw = chore.subTasks.joinToString("\n") { it.title },
             type = chore.recurrenceType,
+            scheduledDaysCsv = chore.scheduledDaysCsv.ifBlank { ChoreScheduleEngine.SCHEDULE_SUN_TUE_THU_SAT },
             hasUserEdits = false
         )
     }
@@ -234,7 +299,8 @@ class MainViewModel @Inject constructor(
         category: String? = null,
         description: String? = null,
         subTasksRaw: String? = null,
-        type: RecurrenceType? = null
+        type: RecurrenceType? = null,
+        scheduledDaysCsv: String? = null
     ) {
         val cur = choreDraftFlow.value
         choreDraftFlow.value = cur.copy(
@@ -243,6 +309,7 @@ class MainViewModel @Inject constructor(
             description = description ?: cur.description,
             subTasksRaw = subTasksRaw ?: cur.subTasksRaw,
             type = type ?: cur.type,
+            scheduledDaysCsv = scheduledDaysCsv ?: cur.scheduledDaysCsv,
             hasUserEdits = true
         )
     }
@@ -256,9 +323,24 @@ class MainViewModel @Inject constructor(
         val subs = d.subTasksRaw.lines().map { it.trim() }.filter { it.isNotEmpty() }
         viewModelScope.launch {
             val result = if (d.editingChoreId == null) {
-                repository.addCustomChore(d.title, d.category, d.description, d.type, subs)
+                repository.addCustomChore(
+                    title = d.title,
+                    category = d.category,
+                    description = d.description,
+                    recurrenceType = d.type,
+                    subTaskTitles = subs,
+                    scheduledDaysCsv = d.scheduledDaysCsv
+                )
             } else {
-                repository.updateChore(d.editingChoreId, d.title, d.category, d.description, d.type, subs)
+                repository.updateChore(
+                    choreId = d.editingChoreId,
+                    title = d.title,
+                    category = d.category,
+                    description = d.description,
+                    recurrenceType = d.type,
+                    subTaskTitles = subs,
+                    scheduledDaysCsv = d.scheduledDaysCsv
+                )
             }
             result.onSuccess { saved ->
                 toastFlow.value = if (d.editingChoreId == null) {
@@ -267,7 +349,7 @@ class MainViewModel @Inject constructor(
                     "Updated \"${d.title.trim()}\""
                 }
                 choreDraftFlow.value = ChoreDraft()
-                if (uiState.value.isPaired) pushOrQueue(saved.id)
+                if (uiState.value.isPaired) pushOrQueue(choreId = saved.id)
                 onSuccess()
             }.onFailure {
                 toastFlow.value = it.message ?: "Enter a chore name."
@@ -279,9 +361,10 @@ class MainViewModel @Inject constructor(
         val now = System.currentTimeMillis()
         if (now - (lastTapMs[choreId] ?: 0L) < 200L) return
         lastTapMs[choreId] = now
+        val targetDate = selectedDateFlow.value
         viewModelScope.launch {
-            repository.toggleChoreLocal(choreId, now).onSuccess {
-                if (uiState.value.isPaired) pushOrQueue(choreId)
+            repository.toggleChoreForDate(choreId, targetDate, now).onSuccess { compId ->
+                if (uiState.value.isPaired) pushOrQueue(completionId = compId)
             }.onFailure { toastFlow.value = it.message ?: "Could not update chore." }
         }
     }
@@ -291,26 +374,28 @@ class MainViewModel @Inject constructor(
         val now = System.currentTimeMillis()
         if (now - (lastTapMs[key] ?: 0L) < 180L) return
         lastTapMs[key] = now
+        val targetDate = selectedDateFlow.value
         viewModelScope.launch {
-            repository.toggleSubTaskLocal(choreId, subTaskId, now).onSuccess {
-                if (uiState.value.isPaired) pushOrQueue(choreId)
+            repository.toggleSubTaskForDate(choreId, subTaskId, targetDate, now).onSuccess { compId ->
+                if (uiState.value.isPaired) pushOrQueue(completionId = compId)
             }.onFailure { toastFlow.value = it.message ?: "Could not update subtask." }
         }
     }
 
     fun onDeleteChore(choreId: String) {
+        val targetDate = selectedDateFlow.value
         viewModelScope.launch {
-            repository.deleteChore(choreId).onSuccess {
+            repository.deleteChore(choreId, targetDate).onSuccess {
                 toastFlow.value = "Chore removed."
-                if (uiState.value.isPaired) pushOrQueue(choreId)
+                if (uiState.value.isPaired) pushOrQueue(choreId = choreId)
             }.onFailure { toastFlow.value = it.message ?: "Could not remove chore." }
         }
     }
 
     /** Push straight to Firestore right away (~200ms); fall back to WorkManager only if offline/failed. */
-    private fun pushOrQueue(choreId: String) {
+    private fun pushOrQueue(choreId: String? = null, completionId: String? = null) {
         viewModelScope.launch {
-            repository.pushChoreImmediately(choreId)
+            repository.pushImmediately(choreId = choreId, completionId = completionId)
                 .onFailure { SyncChoresWorker.enqueue(context) }
         }
     }
@@ -406,16 +491,54 @@ class MainViewModel @Inject constructor(
             updateFlow.value = UpdateUiState.Checking
             updateFlow.value = when (val result = updateManager.checkForUpdate()) {
                 is UpdateCheckResult.UpToDate -> UpdateUiState.UpToDate
-                is UpdateCheckResult.UpdateAvailable -> UpdateUiState.Available(result.release)
-                is UpdateCheckResult.Error -> UpdateUiState.Error(result.message)
+                is UpdateCheckResult.UpdateAvailable -> {
+                    lastAttemptedRelease = result.release
+                    UpdateUiState.Available(result.release)
+                }
+                is UpdateCheckResult.Error -> UpdateUiState.Error(result.message, null)
             }
         }
     }
 
     fun onDownloadUpdate(release: AppReleaseInfo) {
-        updateFlow.value = UpdateUiState.Downloading("Starting download...")
-        updateManager.downloadAndInstall(release) { status ->
-            updateFlow.value = UpdateUiState.Downloading(status)
+        lastAttemptedRelease = release
+        updateFlow.value = UpdateUiState.Downloading(0f, "Connecting to server...", release)
+        updateManager.downloadAndInstall(release) { event ->
+            handleUpdateEvent(event, release)
+        }
+    }
+
+    fun onCancelDownload() {
+        updateManager.cancelDownload()
+        val rel = lastAttemptedRelease
+        updateFlow.value = if (rel != null) UpdateUiState.Available(rel) else UpdateUiState.Idle
+    }
+
+    fun onInstallDownloaded(apkFile: File, versionName: String) {
+        updateManager.launchInstaller(apkFile, versionName) { event ->
+            handleUpdateEvent(event, lastAttemptedRelease)
+        }
+    }
+
+    fun onRefreshInstallPermission() {
+        val current = updateFlow.value
+        if (current is UpdateUiState.ReadyToInstall && current.needsPermission && updateManager.canRequestPackageInstalls()) {
+            updateFlow.value = current.copy(needsPermission = false)
+        }
+    }
+
+    private fun handleUpdateEvent(event: UpdateProgressEvent, release: AppReleaseInfo?) {
+        updateFlow.value = when (event) {
+            is UpdateProgressEvent.Downloading -> {
+                val rel = release ?: lastAttemptedRelease ?: return
+                UpdateUiState.Downloading(event.progress, event.message, rel)
+            }
+            is UpdateProgressEvent.ReadyToInstall ->
+                UpdateUiState.ReadyToInstall(event.apkFile, event.versionName, event.needsPermission)
+            is UpdateProgressEvent.Failed ->
+                UpdateUiState.Error(event.message, release)
+            is UpdateProgressEvent.Cancelled ->
+                if (release != null) UpdateUiState.Available(release) else UpdateUiState.Idle
         }
     }
 }

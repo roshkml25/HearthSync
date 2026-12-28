@@ -34,7 +34,6 @@ class MainActivity : ComponentActivity() {
             if (event == Lifecycle.Event.ON_RESUME) {
                 lifecycleScope.launch {
                     repository.ensureSeededOnce()
-                    repository.runRollover()
                     SyncChoresWorker.enqueue(applicationContext)
                 }
             }
